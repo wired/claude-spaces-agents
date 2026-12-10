@@ -287,11 +287,11 @@ load_breaks << 'BREAKS'
 +     [[ "${proj}" == "${PWD}" ]] && cs_sort_entries "${start}" "${proj}"
 
 @@ a custom project name is ignored in the list | test_project_rows
--     leaf="${PROJECT_NAMES[${sanitized}]:-${DISPLAY_NAMES[${proj}]:-${proj##*/}}}"
+-     leaf="${leaf:-${DISPLAY_NAMES[${proj}]:-${proj##*/}}}"
 +     leaf="${DISPLAY_NAMES[${proj}]:-${proj##*/}}"
 
 @@ two projects have no empty row between them | test_project_rows test_jump_numbers_drawn
--       cs_entry_append "__spacer_proj_${sanitized}__" "" "0" "" "" "spacer" ""
+-       cs_entry_append "__spacer_proj_${proj}__" "" "0" "" "" "spacer" ""
 +       :
 
 @@ a session of this project is listed as another project's | test_project_rows test_same_list_from_any_project
@@ -958,6 +958,69 @@ load_breaks << 'BREAKS'
 -       [[ -f "${dir}/project_path" && "${dir}" != "${STATE_DIR}" ]] || continue
 +       [[ "${dir}" != "${STATE_DIR}" ]] || continue
 
+@@ a project loses its own state dir when the other one is closed | test_state_dir_per_project
+-   if [[ "${owner}" != "$1" ]]; then
+-     owner=""
++   if true; then
++     owner=""
+
+@@ the launcher names the state dir by itself | test_e2e_alike_projects
+-     STATE_DIR=$(cs_state_dir_of "${PWD}")
+-     cs_assert_state_dir_safe
+-     mkdir -p "${STATE_DIR}"
++     STATE_DIR="${CS_STATE_ROOT}/${PWD_SANITIZED}"
++     cs_assert_state_dir_safe
++     mkdir -p "${STATE_DIR}"
+
+@@ a state dir is taken over another project's claim | test_state_dir_claimed_at_once
+-     ln "${STATE_DIR}/project_path.$$" "${STATE_DIR}/project_path" 2>/dev/null
++     cp "${STATE_DIR}/project_path.$$" "${STATE_DIR}/project_path"; return 0
+
+@@ an empty project_path is never replaced | test_state_dir_claimed_at_once
+-   # There is a file that names no project, or links are not possible there.
+-   echo "${PWD}" > "${STATE_DIR}/project_path"
++   :
+
+@@ a view with another project's state dir counts as current | test_e2e_alike_projects_shared_before
+-   if [[ -n "${focus_in}" && "${focus_in}" != "CS_FOCUS_IN=${STATE_DIR}/focus_in" ]]; then
++   if false; then
+
+@@ a picker goes on in a state dir that is another project's | test_e2e_alike_projects_shared_before
+-      || [[ "$(cs_read_state project_path)" != "${PWD}" ]]; then
++      || false; then
+
+@@ the restart marker is left in another project's state dir | test_e2e_alike_projects_shared_before
+-     { : > "$(cs_state_dir_of "${PWD}")/restart_required"; } 2>/dev/null
++     : > "${STATE_DIR}/restart_required"
+
+@@ a reset names the state dir by itself | test_e2e_alike_projects
+-   STATE_DIR=$(cs_state_dir_of "${PWD}")
+-   cs_assert_state_dir_safe
+-   _tmux kill-server 2>/dev/null || true
++   STATE_DIR="${CS_STATE_ROOT}/${PWD_SANITIZED}"
++   cs_assert_state_dir_safe
++   _tmux kill-server 2>/dev/null || true
+
+@@ two projects whose paths look alike have the same row | test_alike_projects_in_list
+-     cs_entry_append "__proj_${proj}__" "${leaves[${proj}]}" "0" "" "" "project" "${proj}"
++     cs_entry_append "__proj_${proj//_/-}__" "${leaves[${proj}]}" "0" "" "" "project" "${proj}"
+
+@@ an older project name is not read | test_project_names_by_path test_project_rows
+-   printf -v "$1" '%s' "${PROJECT_NAMES[$2]-${PROJECT_NAMES[${_cn_old}]:-}}"
++   printf -v "$1" '%s' "${PROJECT_NAMES[$2]:-}"
+
+@@ a cleared project name gives way to an older one | test_project_names_by_path
+-   printf -v "$1" '%s' "${PROJECT_NAMES[$2]-${PROJECT_NAMES[${_cn_old}]:-}}"
++   printf -v "$1" '%s' "${PROJECT_NAMES[$2]:-${PROJECT_NAMES[${_cn_old}]:-}}"
+
+@@ a path goes into the names file as it is | test_project_names_by_path
+-       cs_set_kv "${PROJECT_NAMES_FILE}" "$(cs_name_key "${target_path}")" "${CS_INPUT_RESULT}"
++       cs_set_kv "${PROJECT_NAMES_FILE}" "${target_path}" "${CS_INPUT_RESULT}"
+
+@@ a path from the names file is not read back | test_project_names_by_path
+-       [[ "${nkey}" == /* ]] && printf -v nkey '%b' "${nkey//%/\\x}"
++       :
+
 # ── terminals ────────────────────────────────────
 
 @@ a terminal opens in the project root | test_term_opens_in_session_cwd
@@ -1054,9 +1117,9 @@ load_breaks << 'BREAKS'
 -   TMUX_SERVER="${srv}" _tmux kill-pane -t "${tp}" 2>/dev/null || true
 +   :
 
-@@ a state dir is taken for another project's by its name | test_term_end_other_project
--   [[ "${path}" == "${proj}" && -n "${pid}" ]] || return 0
-+   [[ -n "${pid}" ]] || return 0
+@@ two projects whose paths look alike share a state dir | test_state_dir_per_project test_e2e_alike_projects test_term_end_other_project
+-     [[ -n "${owner}" && "${owner}" != "$1" ]] || own="${plain}"
++     own="${plain}"
 
 @@ pane IDs of an earlier server are used in this one | test_term_end_other_project
 -   [[ "$(TMUX_SERVER="${srv}" _tmux display-message -p -t "${picker}" '#{pane_pid}' 2>/dev/null)" == "${pid}" ]] || return 0
@@ -1314,8 +1377,9 @@ load_breaks << 'BREAKS'
 +   _tmux bind-key f send-keys -t "${PICKER_PANE}" f
 
 @@ new code runs against an old server's layout | test_e2e_compat_gate
--   if [[ "$(cs_read_state compat_version)" != "${CS_COMPAT_VERSION}" ]]; then
--     : > "${STATE_DIR}/restart_required"
+-   if [[ "$(cs_read_state compat_version)" != "${CS_COMPAT_VERSION}" ]] \
+-      || [[ "$(cs_read_state project_path)" != "${PWD}" ]]; then
+-     { : > "$(cs_state_dir_of "${PWD}")/restart_required"; } 2>/dev/null
 -     _tmux kill-server 2>/dev/null || true
 -     exit 0
 -   fi

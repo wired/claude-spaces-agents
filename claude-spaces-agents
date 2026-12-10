@@ -412,6 +412,22 @@ cs_sanitize_path() {
 }
 PWD_SANITIZED=$(cs_sanitize_path "${PWD}")
 
+# The state directory of project $1. Two paths can sanitize to the same name
+# (/a/b_c and /a/b-c). The directory is the first one's; the next one gets a
+# number behind the name, and keeps that directory for as long as it is there.
+cs_state_dir_of() {
+  local plain own owner=""
+  plain="${CS_STATE_ROOT}/$(cs_sanitize_path "$1")"
+  own="${plain}-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  { owner=$(< "${own}/project_path"); } 2>/dev/null
+  if [[ "${owner}" != "$1" ]]; then
+    owner=""
+    { owner=$(< "${plain}/project_path"); } 2>/dev/null
+    [[ -n "${owner}" && "${owner}" != "$1" ]] || own="${plain}"
+  fi
+  echo "${own}"
+}
+
 # Refuse to operate on a malformed STATE_DIR. Used before any rm -rf.
 cs_assert_state_dir_safe() {
   if [[ -z "${PWD_SANITIZED}" \
@@ -422,6 +438,26 @@ cs_assert_state_dir_safe() {
     echo "ERROR: refusing to operate on malformed STATE_DIR='${STATE_DIR}'" >&2
     exit 1
   fi
+}
+
+# Take this project's state directory and set STATE_DIR. project_path is linked
+# into place, whole, and never over another one. So when two projects want the
+# same directory at once, one gets it, and the other looks again.
+cs_claim_state_dir() {
+  local owner i
+  for i in 1 2 3 4; do
+    STATE_DIR=$(cs_state_dir_of "${PWD}")
+    cs_assert_state_dir_safe
+    mkdir -p "${STATE_DIR}"
+    owner=""
+    { owner=$(< "${STATE_DIR}/project_path"); } 2>/dev/null
+    [[ "${owner}" == "${PWD}" ]] && return 0
+    echo "${PWD}" > "${STATE_DIR}/project_path.$$"
+    ln "${STATE_DIR}/project_path.$$" "${STATE_DIR}/project_path" 2>/dev/null
+    rm -f "${STATE_DIR}/project_path.$$"
+  done
+  # There is a file that names no project, or links are not possible there.
+  echo "${PWD}" > "${STATE_DIR}/project_path"
 }
 
 cs_init_state() {
@@ -437,24 +473,27 @@ cs_init_state() {
   [[ -L "${CS_STATE_ROOT}" || ! -O "${CS_STATE_ROOT}" ]] && { echo "ERROR: ${CS_STATE_ROOT} swapped after mkdir" >&2; exit 1; }
 
   PWD_SANITIZED=$(cs_sanitize_path "${PWD}")
-  local sanitized="${PWD_SANITIZED}"
-  STATE_DIR="${CS_STATE_ROOT}/${sanitized}"
-  cs_assert_state_dir_safe
+  cs_claim_state_dir
   # If picker pane from previous run is dead, wipe stale state
   cs_refresh_pane_cache
   local old_picker
   old_picker=$(cs_read_state picker_pane)
   if [[ -n "${old_picker}" ]] && ! cs_pane_alive "${old_picker}"; then
     rm -rf "${STATE_DIR}"
+    cs_claim_state_dir
   fi
-  mkdir -p "${STATE_DIR}"
-  echo "${PWD}" > "${STATE_DIR}/project_path"
   # Stamp compat_version exactly when there is no live picker — i.e. we are the ones about to
   # build this server's topology. Keying this on "is the dir fresh" instead would never
   # stamp a dir that exists without a picker_pane (picker_pane is written by the picker
   # itself, later), and the gate would then kill every server it starts: a boot loop.
   # A LIVE picker means some other version built this server — leave it unstamped so
-  # the gate can see the mismatch.
+  # the gate can see the mismatch. The same for a server whose picker has another
+  # state directory: two projects with similar paths once shared one.
+  local focus_in
+  focus_in=$(_tmux show-environment -g CS_FOCUS_IN 2>/dev/null)
+  if [[ -n "${focus_in}" && "${focus_in}" != "CS_FOCUS_IN=${STATE_DIR}/focus_in" ]]; then
+    return 0
+  fi
   if [[ -z "${old_picker}" ]] || ! cs_pane_alive "${old_picker}"; then
     echo "${CS_COMPAT_VERSION}" > "${STATE_DIR}/compat_version"
   fi
@@ -561,15 +600,38 @@ SHOWN=""
 WINDOW_FOCUSED=1
 RECENT_CUTOFF=0
 
+# The names the user gave to projects, by path. Older ones are by the sanitized
+# path, which starts with a dash and can be two projects'.
 cs_load_project_names() {
   PROJECT_NAMES=()
   if [[ -f "${PROJECT_NAMES_FILE}" ]]; then
     local nkey nval
     while IFS='=' read -r nkey nval; do
       [[ -z "${nkey}" || "${nkey}" =~ ^[[:space:]]*# ]] && continue
+      # a path is written as cs_name_key does
+      [[ "${nkey}" == /* ]] && printf -v nkey '%b' "${nkey//%/\\x}"
       PROJECT_NAMES["${nkey}"]="${nval}"
     done < "${PROJECT_NAMES_FILE}"
   fi
+}
+
+# The name the user gave to project $2, into the variable named $1. Empty when
+# there is none. One that was cleared is there and empty, and hides an older one.
+cs_custom_name() {
+  local _cn_old="${2//\//-}"
+  _cn_old="${_cn_old//_/-}"
+  printf -v "$1" '%s' "${PROJECT_NAMES[$2]-${PROJECT_NAMES[${_cn_old}]:-}}"
+}
+
+# Project path $1 as a key of the names file. A = would end the key, and the
+# others mean something in the patterns of cs_set_kv.
+cs_name_key() {
+  local key="${1//%/%25}" c hex
+  for c in '=' '|' '&' '.' '*' '[' ']' '^' '$' "\\"; do
+    printf -v hex '%%%02X' "'${c}"
+    key="${key//"${c}"/${hex}}"
+  done
+  echo "${key}"
 }
 
 # ── Display Name Disambiguation ──────────────────
@@ -1051,12 +1113,11 @@ cs_build_all_entries() {
   # within recent_threshold minutes, closed or not. Recent projects come first,
   # by name; the rest follow, most recent first. Both end on the path, so two
   # projects never tie.
-  local sanitized leaf newest is_recent recent_in="" older_in=""
+  local leaf newest is_recent recent_in="" older_in=""
   local -A leaves=()
   for proj in "${!sessions[@]}"; do
-    sanitized="${proj//\//-}"
-    sanitized="${sanitized//_/-}"
-    leaf="${PROJECT_NAMES[${sanitized}]:-${DISPLAY_NAMES[${proj}]:-${proj##*/}}}"
+    cs_custom_name leaf "${proj}"
+    leaf="${leaf:-${DISPLAY_NAMES[${proj}]:-${proj##*/}}}"
     leaves["${proj}"]="${leaf}"
     newest=0
     is_recent=0
@@ -1087,14 +1148,12 @@ cs_build_all_entries() {
   while IFS= read -r proj; do
     proj="${proj##*$'\x1f'}"
     [[ -n "${proj}" ]] || continue
-    sanitized="${proj//\//-}"
-    sanitized="${sanitized//_/-}"
     if ((first)); then
       first=0
     else
-      cs_entry_append "__spacer_proj_${sanitized}__" "" "0" "" "" "spacer" ""
+      cs_entry_append "__spacer_proj_${proj}__" "" "0" "" "" "spacer" ""
     fi
-    cs_entry_append "__proj_${sanitized}__" "${leaves[${proj}]}" "0" "" "" "project" "${proj}"
+    cs_entry_append "__proj_${proj}__" "${leaves[${proj}]}" "0" "" "" "project" "${proj}"
     start=${#ENTRIES_ID[@]}
     for id in ${sessions[${proj}]}; do
       cs_row_fields name mt "${id}"
@@ -1547,7 +1606,9 @@ cs_client_write_scripts() {
     echo 'echo ""'
     echo 'echo "  claude-spaces-agents"'
     echo 'echo "  ────────────────────"'
-    local _wname="${PROJECT_NAMES[${PWD_SANITIZED}]:-${DISPLAY_NAMES[${PWD}]:-${PWD##*/}}}"
+    local _wname
+    cs_custom_name _wname "${PWD}"
+    _wname="${_wname:-${DISPLAY_NAMES[${PWD}]:-${PWD##*/}}}"
     printf 'echo %q\n' "  Project: ${_wname} (${PWD})"
     echo 'echo ""'
     echo 'echo "  Select a session in the picker, or press :c for a new one."'
@@ -2070,16 +2131,15 @@ cs_term_end() {
     return 0
   fi
   [[ -n "${proj}" ]] || return 0
-  local dir srv path="" picker="" pid="" tp=""
-  dir="${CS_STATE_ROOT}/$(cs_sanitize_path "${proj}")"
+  local dir srv picker="" pid="" tp=""
+  dir=$(cs_state_dir_of "${proj}")
   srv=$(cs_server_name "${proj}")
-  # Pane IDs start over in every server, so the state has to be this project's
-  # (/a/b_c and /a/b-c share a directory) and this server's: its picker runs there.
-  { path=$(< "${dir}/project_path"); } 2>/dev/null
+  # Pane IDs start over in every server, so the state has to be this server's:
+  # its picker runs there.
   { picker=$(< "${dir}/picker_pane"); } 2>/dev/null
   { pid=$(< "${dir}/picker_pid"); } 2>/dev/null
   { tp=$(< "${dir}/term/${id}"); } 2>/dev/null
-  [[ "${path}" == "${proj}" && -n "${pid}" ]] || return 0
+  [[ -n "${pid}" ]] || return 0
   [[ "${picker}" =~ ^%[0-9]+$ && "${tp}" =~ ^%[0-9]+$ ]] || return 0
   [[ "$(TMUX_SERVER="${srv}" _tmux display-message -p -t "${picker}" '#{pane_pid}' 2>/dev/null)" == "${pid}" ]] || return 0
   TMUX_SERVER="${srv}" _tmux kill-pane -t "${tp}" 2>/dev/null || true
@@ -3102,7 +3162,9 @@ cs_picker_loop() {
   mkdir -p "${SEEN_DIR}" "${STATE_DIR}/term"
   cs_load_project_names
   cs_compute_display_names
-  _tmux rename-session "${PROJECT_NAMES[${PWD_SANITIZED}]:-${DISPLAY_NAMES[${PWD}]:-${PWD##*/}}}" 2>/dev/null || true
+  local own_name
+  cs_custom_name own_name "${PWD}"
+  _tmux rename-session "${own_name:-${DISPLAY_NAMES[${PWD}]:-${PWD##*/}}}" 2>/dev/null || true
   # Following reads the client pane's title. The user's tmux.conf is sourced and
   # may have turned this off.
   _tmux set -gw allow-set-title on 2>/dev/null || true
@@ -3343,14 +3405,6 @@ cs_move_up() {
       SELECTED=$(( (SELECTED - 1 + n) % n ))
     done
   fi
-}
-
-cs_del_kv() {
-  local file="$1" key="$2"
-  [[ -f "${file}" ]] || return 0
-  local tmp="${file}.tmp"
-  grep -v "^${key}=" "${file}" > "${tmp}" 2>/dev/null || true
-  mv "${tmp}" "${file}"
 }
 
 cs_set_kv() {
@@ -3594,24 +3648,20 @@ cs_confirm_shutdown() {
 
 cs_rename_project() {
   local target_path=""
-  local sanitized=""
   cs_cursor_project target_path || return 0
   [[ -n "${target_path}" ]] || return 0
-  sanitized=$(cs_sanitize_path "${target_path}")
 
-  local old_name="${PROJECT_NAMES[${sanitized}]:-}"
+  local old_name
+  cs_custom_name old_name "${target_path}"
   local width
   width=$(tput cols)
   cs_render_header_bar "\e[7m${CS_CLR_PROMPT_WARN}" "Project: " "${width}"
   printf '\e[1;10H\e[7m%b' "${CS_CLR_PROMPT_WARN}"
   printf '\e[?25h'
   if cs_read_line "${old_name}"; then
-    if [[ -n "${CS_INPUT_RESULT}" ]]; then
-      cs_set_kv "${PROJECT_NAMES_FILE}" "${sanitized}" "${CS_INPUT_RESULT}"
-      PROJECT_NAMES["${sanitized}"]="${CS_INPUT_RESULT}"
-    elif [[ -n "${old_name}" ]]; then
-      cs_del_kv "${PROJECT_NAMES_FILE}" "${sanitized}"
-      unset "PROJECT_NAMES[${sanitized}]"
+    if [[ -n "${CS_INPUT_RESULT}" || -n "${old_name}" ]]; then
+      cs_set_kv "${PROJECT_NAMES_FILE}" "$(cs_name_key "${target_path}")" "${CS_INPUT_RESULT}"
+      PROJECT_NAMES["${target_path}"]="${CS_INPUT_RESULT}"
     fi
     cs_rescan
   fi
@@ -3753,7 +3803,7 @@ cs_remove_keybindings() {
 # Closes the view and clears its state. Sessions keep running.
 cs_reset() {
   PWD_SANITIZED=$(cs_sanitize_path "${PWD}")
-  STATE_DIR="${CS_STATE_ROOT}/${PWD_SANITIZED}"
+  STATE_DIR=$(cs_state_dir_of "${PWD}")
   cs_assert_state_dir_safe
   _tmux kill-server 2>/dev/null || true
   rm -rf "${STATE_DIR}"
@@ -3884,8 +3934,11 @@ if [[ "${CS_PICKER:-}" == "1" ]]; then
   # against a topology we didn't build, and we can't migrate it, so stop the server.
   # Leave a marker for cs_launch to explain — anything printed here dies with the
   # server. Do NOT wipe STATE_DIR, or the marker goes with it.
-  if [[ "$(cs_read_state compat_version)" != "${CS_COMPAT_VERSION}" ]]; then
-    : > "${STATE_DIR}/restart_required"
+  # A state directory that is another project's by now is the same case. The
+  # marker goes where this project's launcher looks.
+  if [[ "$(cs_read_state compat_version)" != "${CS_COMPAT_VERSION}" ]] \
+     || [[ "$(cs_read_state project_path)" != "${PWD}" ]]; then
+    { : > "$(cs_state_dir_of "${PWD}")/restart_required"; } 2>/dev/null
     _tmux kill-server 2>/dev/null || true
     exit 0
   fi

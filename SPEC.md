@@ -476,8 +476,8 @@ terminal keys, rename project, detach, reload, config).
   screen if it was showing the session. The terminal is in that project's server and is killed
   there at once, by its pane ID from that project's `term/<id>`. Its picker forgets the rest on
   its next scan, as when a shell exits. Pane IDs start over in every server, so the state
-  directory is used only when its `project_path` is that project (two paths can have the same
-  directory name) and its `picker_pid` is what runs in its `picker_pane` in that server now.
+  directory is used only when its `picker_pid` is what runs in its `picker_pane` in that server
+  now.
 - **This and below.** `:X` and `:S` act on the cursor's row and the rows after it, up to the last
   session of that project, whatever the project. They are in the menu of a session row only: the
   first session of a project is the whole project. They have no prefix key.
@@ -646,6 +646,13 @@ and detaches, the launcher changes to that directory and loops (§ Other project
 State lives in `${XDG_RUNTIME_DIR}/claude-spaces-agents/<sanitized-cwd>/`, or under
 `/tmp/claude-spaces-agents-${UID}/` when `XDG_RUNTIME_DIR` is unset.
 
+Sanitizing turns `/` and `_` into `-`, so two projects can get the same name (`/a/b_c` and
+`/a/b-c`). The directory belongs to the one its `project_path` names. The other one gets
+`<sanitized-cwd>-<checksum of the path>`, and stays there for as long as that directory exists,
+also when the first one is gone. Every lookup goes through `cs_state_dir_of`. The launcher takes a
+directory by linking `project_path` into it, which fails when there is one: two projects opened at
+the same moment cannot get the same.
+
 - Server names use the prefix `csa`, state root and config use `claude-spaces-agents`, so both
   tools can run on the same project. The prefix must never start with `cs-`: claude-spaces finds
   its own servers by globbing sockets named `cs-*`, and would take these for its own.
@@ -657,6 +664,9 @@ State lives in `${XDG_RUNTIME_DIR}/claude-spaces-agents/<sanitized-cwd>/`, or un
   topology. A picker that finds a different value writes `restart_required` and kills the server,
   and the launcher explains once it has the terminal back. Nothing is migrated. A restart costs
   no session, but it kills the terminals.
+- The gate also closes on a view whose picker has another project's state directory. Views of two
+  projects with the same sanitized path shared one until 0.2.0-dev at `852d23d`. The launcher sees
+  it by the server's `CS_FOCUS_IN`, the picker by `project_path`.
 - `--reset` kills the server and wipes the state dir. Sessions are untouched; terminals die with
   the server.
 
@@ -687,7 +697,7 @@ Persistent files, respecting `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME`:
 | File | Purpose |
 |---|---|
 | `~/.config/claude-spaces-agents/config` | configuration (see § Open questions) |
-| `~/.local/share/claude-spaces-agents/project_names` | custom project names |
+| `~/.local/share/claude-spaces-agents/project_names` | custom project names, `<path>=<name>`. Characters of the path that mean something in the file or in a pattern are written as `%XX`. An empty name is one that was cleared. Older lines have the sanitized path, which starts with `-`; they are read for a project that has no line of its own |
 | `~/.local/share/claude-spaces-agents/seen/<id>` | empty file; its mtime is when the session was last shown |
 
 ## Polling
@@ -749,6 +759,8 @@ roughly 15% of a core per picker.
   session may be missing from (§ Terminals). In a batch they pass in a moment. Read only the list
   between two commands, and poll once at the end.
 - **`--cwd` for scoping.** It is a prefix match.
+- **Sanitized paths as identity.** Two projects can have the same one. A project is its path: in
+  the rows of the list, in the names file, and in `project_path`.
 - **One list for every picker.** Nothing a picker has of its own may enter a sort key: not
   `$PWD`, not the cursor. If it does, the list changes at every hop again (§ Projects).
 - **Acting on a list with nobody attached.** Every picker in the background reads the same one,

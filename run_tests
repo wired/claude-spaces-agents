@@ -331,7 +331,7 @@ select_row() {
 
 # The id of this project's own row
 own_row() {
-  echo "__proj_$(cs_sanitize_path "${PWD}")__"
+  echo "__proj_${PWD}__"
 }
 
 client_title() {
@@ -597,6 +597,13 @@ e2e_inner() {
 }
 
 e2e_state() {
+  local d
+  for d in "${TEST_TMP}"/e2e/run/claude-spaces-agents/*/; do
+    if [[ "$(cat "${d}project_path" 2>/dev/null)" == "$(e2e_project "$1")" ]]; then
+      echo "${d%/}"
+      return 0
+    fi
+  done
   echo "${TEST_TMP}/e2e/run/claude-spaces-agents/$(cs_sanitize_path "$(e2e_project "$1")")"
 }
 
@@ -605,7 +612,7 @@ e2e_cleanup() {
   sockdir="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"
   tmux -L "${E2E_OUTER}" kill-server 2>/dev/null
   rm -f "${sockdir}/${E2E_OUTER}"
-  for p in a b; do
+  for p in a b p_q p-q; do
     tmux -L "$(e2e_inner "${p}")" kill-server 2>/dev/null
     rm -f "${sockdir}/$(e2e_inner "${p}")"
   done
@@ -614,7 +621,7 @@ e2e_cleanup() {
 
 # e2e_launch <project> — start the launcher there, in the outer server's pane
 e2e_launch() {
-  mkdir -p "${TEST_TMP}/e2e/home" "${TEST_TMP}/e2e/run" "$(e2e_project a)" "$(e2e_project b)"
+  mkdir -p "${TEST_TMP}/e2e/home" "${TEST_TMP}/e2e/run" "$(e2e_project a)" "$(e2e_project b)" "$(e2e_project "$1")"
   # A user's tmux.conf can turn title recording off; following depends on it.
   echo 'set -gw allow-set-title off' > "${TEST_TMP}/e2e/home/.tmux.conf"
   local cmd
@@ -646,8 +653,8 @@ e2e_wait_outer() {
 # e2e_wait_up <project> — until that project's picker has built its window
 e2e_wait_up() {
   local i st
-  st=$(e2e_state "$1")
   for ((i = 0; i < 100; i++)); do
+    st=$(e2e_state "$1")
     if [[ -s "${st}/picker_pane" && -s "${st}/client_pane" ]] \
        && tmux -L "$(e2e_inner "$1")" has-session 2>/dev/null; then
       sleep 0.3
@@ -2621,7 +2628,7 @@ test_pending_load_shows_session() {
 # Claude pane means this project, wherever the cursor was left.
 test_route_actions() {
   local other_row
-  other_row="__proj_$(cs_sanitize_path /work/other)__"
+  other_row="__proj_/work/other__"
   fake_add aaaaaaa1 done idle "mine"
   fake_add bbbbbbb1 done idle "theirs" "/work/other"
   cs_poll 1 || { fail "poll failed"; return 1; }
@@ -2678,7 +2685,7 @@ test_route_actions() {
 # project row has nothing to stop.
 test_stop_remove_other_project() {
   local other_row
-  other_row="__proj_$(cs_sanitize_path /work/other)__"
+  other_row="__proj_/work/other__"
   fake_add aaaaaaa1 done idle "mine"
   fake_add bbbbbbb1 done idle "theirs" "/work/other"
   fake_add bbbbbbb2 done idle "theirs too" "/work/other"
@@ -2711,6 +2718,129 @@ test_stop_remove_other_project() {
   [[ " ${MENU_KEYS[*]} " != *" x "* ]] || { fail "the menu has Stop on a project row"; return 1; }
   cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
   [[ ! -s "${FAKE_CLAUDE_DIR}/cmd.log" ]] || { fail "a project row was stopped: $(cat "${FAKE_CLAUDE_DIR}/cmd.log")"; return 1; }
+}
+
+# Two paths that only differ in _ and - are two projects in the list: the cursor
+# stays on the one it was put on, and a name given to one is not the other's.
+test_alike_projects_in_list() {
+  local i p
+  fake_add aaaaaaa1 done idle "in p_q" "/work/p_q"
+  fake_add bbbbbbb1 done idle "in p-q" "/work/p-q"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  for p in /work/p_q /work/p-q; do
+    for ((i = 0; i < ${#ENTRIES_ID[@]}; i++)); do
+      [[ "${ENTRIES_TYPE[${i}]}" == "project" && "${ENTRIES_PATH[${i}]}" == "${p}" ]] && SELECTED=${i}
+    done
+    cs_rescan
+    assert_eq "the cursor after a scan" "${ENTRIES_PATH[${SELECTED}]}" "${p}" || return 1
+  done
+}
+
+# rename_to <session> <name> — rename the project of that session's row
+rename_to() {
+  select_row "$1" || return 1
+  # The field starts with the name there is. Esc clears it, and takes two more
+  # characters. On an empty field it would cancel.
+  local clear="" now
+  cs_custom_name now "${ENTRIES_PATH[${SELECTED}]}"
+  [[ -n "${now}" ]] && clear=$'\e..'
+  cs_rename_project <<< "${clear}$2" > /dev/null
+}
+
+name_of() {
+  local n
+  cs_custom_name n "$1"
+  echo "${n}"
+}
+
+# A project's name is kept by its path. One that was kept by the sanitized path
+# is still read, until the project gets another, or none.
+test_project_names_by_path() {
+  local odd='/work/a.b=c|d&e[f]*%25^$x\g' like='/work/aXb=c|d&e[f]*%25^$x\g'
+  fake_add aaaaaaa1 done idle "one" "/work/p_q"
+  fake_add bbbbbbb1 done idle "two" "/work/p-q"
+  fake_add ccccccc1 done idle "three" "${like}"
+  fake_add ccccccc2 done idle "four" "${odd}"
+  echo "-work-p-q=Old" > "${PROJECT_NAMES_FILE}"
+  cs_load_project_names
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  assert_eq "an older name" "$(name_of /work/p_q) $(name_of /work/p-q)" "Old Old" || return 1
+
+  rename_to aaaaaaa1 "New" || return 1
+  assert_eq "after a rename" "$(name_of /work/p_q) $(name_of /work/p-q)" "New Old" || return 1
+  cs_load_project_names
+  assert_eq "after a rename, read again" "$(name_of /work/p_q) $(name_of /work/p-q)" "New Old" || return 1
+  [[ "$(project_names)" == *"New|"* && "$(project_names)" == *"Old|"* ]] || { fail "the list: $(project_names)"; return 1; }
+
+  rename_to aaaaaaa1 "" || return 1
+  assert_eq "after clearing it" "$(name_of /work/p_q)" "" || return 1
+  cs_load_project_names
+  assert_eq "after clearing it, read again" "$(name_of /work/p_q) $(name_of /work/p-q)" " Old" || return 1
+  [[ "$(project_names)" == *"p_q|"* ]] || { fail "the list has no name for it: $(project_names)"; return 1; }
+
+  # a path with everything in it that a pattern or the file could take for its own
+  rename_to ccccccc1 "Like" || return 1
+  rename_to ccccccc2 "Odd" || return 1
+  rename_to ccccccc2 "Odd again" || return 1
+  cs_load_project_names
+  assert_eq "an odd path" "$(name_of "${odd}")" "Odd again" || return 1
+  assert_eq "a path that is like it" "$(name_of "${like}")" "Like" || return 1
+  assert_eq "lines in the file" "$(wc -l < "${PROJECT_NAMES_FILE}" | tr -d ' ')" "4"
+}
+
+# The state directory is named after the path. When that name is another
+# project's, it gets a number, and the project keeps it while it is there.
+test_state_dir_per_project() {
+  local plain="${CS_STATE_ROOT}/-a-b-c" own rc=0
+  state_dir_checks || rc=1
+  rm -rf "${CS_STATE_ROOT}"/-a-b-c*
+  return "${rc}"
+}
+
+state_dir_checks() {
+  assert_eq "the first project" "$(cs_state_dir_of /a/b_c)" "${plain}" || return 1
+  mkdir -p "${plain}"
+  echo "/a/b_c" > "${plain}/project_path"
+  assert_eq "the first project, once there" "$(cs_state_dir_of /a/b_c)" "${plain}" || return 1
+  own=$(cs_state_dir_of /a/b-c)
+  [[ "${own}" == "${plain}"-?* ]] || { fail "the second project's: ${own}"; return 1; }
+  mkdir -p "${own}"
+  echo "/a/b-c" > "${own}/project_path"
+  # the first one is closed: its directory goes, and the second is still where it was
+  rm -rf "${plain}"
+  assert_eq "the second project, alone" "$(cs_state_dir_of /a/b-c)" "${own}" || return 1
+  assert_eq "the first project, again" "$(cs_state_dir_of /a/b_c)" "${plain}"
+}
+
+# Two projects that want the same directory at the same moment: one gets it.
+test_state_dir_claimed_at_once() {
+  local n rc=0 r1="${TEST_TMP}/claim1" r2="${TEST_TMP}/claim2"
+  for ((n = 0; n < 20; n++)); do
+    rm -rf "${CS_STATE_ROOT}"/-a-b-c*
+    ( PWD=/a/b_c; cs_claim_state_dir; echo "${STATE_DIR}" > "${r1}" ) &
+    ( PWD=/a/b-c; cs_claim_state_dir; echo "${STATE_DIR}" > "${r2}" ) &
+    wait
+    if [[ "$(cat "${r1}")" == "$(cat "${r2}")" ]]; then
+      fail "round ${n}: both got $(cat "${r1}")"
+      rc=1
+      break
+    fi
+    if [[ "$(cat "$(cat "${r1}")/project_path") $(cat "$(cat "${r2}")/project_path")" != "/a/b_c /a/b-c" ]]; then
+      fail "round ${n}: a directory names the other project"
+      rc=1
+      break
+    fi
+  done
+  # a file that names nobody does not stop it
+  rm -rf "${CS_STATE_ROOT}"/-a-b-c*
+  mkdir -p "${CS_STATE_ROOT}/-a-b-c"
+  : > "${CS_STATE_ROOT}/-a-b-c/project_path"
+  ( PWD=/a/b_c; cs_claim_state_dir )
+  [[ "$(cat "${CS_STATE_ROOT}/-a-b-c/project_path")" == "/a/b_c" ]] || { fail "an empty project_path stays empty"; rc=1; }
+  rm -rf "${CS_STATE_ROOT}"/-a-b-c*
+  return "${rc}"
 }
 
 # When the row under the cursor goes away, the cursor is not left on the empty
@@ -3678,11 +3808,11 @@ test_read_state_into() {
 test_scripts_injection_safe() {
   local marker="${TEST_TMP}/SCRIPT_PWNED"
   local saved_pwd="${PWD}" saved_san="${PWD_SANITIZED}"
-  # a project name that closes the echo string and runs a command
-  PROJECT_NAMES[${PWD_SANITIZED}]='x"; touch '"'${marker}.name'"'; echo "'
-  # and a project directory whose name does the same to `cd`
+  # a project directory whose name runs a command after `cd`
   local evil="${TEST_TMP}/evil \$(touch ${marker}.path); \`touch ${marker}.tick\`"
   mkdir -p "${evil}"
+  # and a project name that closes the echo string and does the same
+  PROJECT_NAMES["${evil}"]='x"; touch '"'${marker}.name'"'; echo "'
   PWD="${evil}"
   cs_client_write_scripts
   PWD="${saved_pwd}"
@@ -3693,7 +3823,7 @@ test_scripts_injection_safe() {
   sleep 0.3
   cs_show_session aaaaaaa1
   sleep 0.4
-  unset "PROJECT_NAMES[${PWD_SANITIZED}]"
+  PROJECT_NAMES=()
   local leaked=""
   [[ -e "${marker}.name" ]] && leaked+="name "
   [[ -e "${marker}.path" ]] && leaked+="path "
@@ -4180,6 +4310,79 @@ test_e2e_stop_ends_other_terminal() {
   panes_of "$(e2e_inner b)" | grep -qw -- "$(cat "${stb}/picker_pane")" || { fail "the other picker is gone"; return 1; }
 }
 
+# Two real views of projects whose paths sanitize to the same name. Opening one,
+# and resetting it, leaves the other as it was, its terminal too.
+test_e2e_alike_projects() {
+  local i st tp
+  fake_add aaaaaaa1 done idle "Here" "$(e2e_project p_q)"
+  fake_add bbbbbbb1 done idle "Over there" "$(e2e_project p-q)"
+  e2e_launch p_q
+  e2e_wait_up p_q || { fail "the picker never came up"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text p_q | grep -q "Here" && break
+    sleep 0.1
+  done
+  st=$(e2e_state p_q)
+  e2e_keys p_q Enter
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(cat "${st}/displayed" 2>/dev/null)" == "aaaaaaa1" ]] && break
+    sleep 0.1
+  done
+  e2e_keys p_q '`'
+  wait_for "${st}/term/aaaaaaa1" || { fail "no terminal"; return 1; }
+  tp=$(cat "${st}/term/aaaaaaa1")
+
+  e2e_launch p-q
+  e2e_wait_up p-q || { fail "the second picker never came up: $(e2e_outer_text | tail -3)"; return 1; }
+  sleep 1.5
+  alike_first_view_intact "opened" || return 1
+  [[ "$(e2e_state p-q)" != "${st}" ]] || { fail "one state directory for two projects"; return 1; }
+
+  tmux -L "${E2E_OUTER}" respawn-pane -k -t o \
+    "cd $(e2e_project p-q) && ${SCRIPT_UNDER_TEST} --reset; exec sleep 99999"
+  e2e_wait_outer "Reset complete" || { fail "the reset did not finish: $(e2e_outer_text | tail -3)"; return 1; }
+  alike_first_view_intact "reset" || return 1
+  if tmux -L "$(e2e_inner p-q)" has-session 2>/dev/null; then
+    fail "the second view was not closed by its reset"
+    return 1
+  fi
+}
+
+# A view that was opened before the two were told apart can have the directory
+# of the other one. The launcher says that it has to restart, and R does it.
+test_e2e_alike_projects_shared_before() {
+  local i plain
+  fake_add aaaaaaa1 done idle "Here" "$(e2e_project p_q)"
+  e2e_launch p_q
+  e2e_wait_up p_q || { fail "the picker never came up"; return 1; }
+  plain=$(e2e_state p_q)
+  # what opening the other one did to it
+  e2e_project p-q > "${plain}/project_path"
+
+  e2e_launch p_q
+  e2e_wait_outer "still uses the old layout" || { fail "the launcher does not say it: $(e2e_outer_text | tail -3)"; return 1; }
+  tmux -L "${E2E_OUTER}" send-keys -t o x
+  e2e_wait_outer "Here" || { fail "the view is not attached"; return 1; }
+  tmux -L "$(e2e_inner p_q)" send-keys -t "$(cat "${plain}/picker_pane")" R
+  e2e_wait_outer "layout changed" || { fail "the launcher did not explain: $(e2e_outer_text | tail -3)"; return 1; }
+  [[ ! -f "${plain}/restart_required" ]] || { fail "the marker is in the other project's directory"; return 1; }
+
+  e2e_launch p_q
+  e2e_wait_up p_q || { fail "the picker did not come up again: $(e2e_outer_text | tail -3)"; return 1; }
+  [[ "$(e2e_state p_q)" != "${plain}" ]] || { fail "it still has the other project's directory"; return 1; }
+  assert_eq "whose the first directory is" "$(cat "${plain}/project_path")" "$(e2e_project p-q)" || return 1
+  assert_eq "the view's own state directory" \
+    "$(tmux -L "$(e2e_inner p_q)" show-environment -g CS_FOCUS_IN)" "CS_FOCUS_IN=$(e2e_state p_q)/focus_in"
+}
+
+# alike_first_view_intact <what the other one was> — uses st and tp
+alike_first_view_intact() {
+  assert_eq "the first project's state once the other was $1" "$(cat "${st}/project_path" 2>/dev/null)" "$(e2e_project p_q)" || return 1
+  assert_eq "what it displays" "$(cat "${st}/displayed" 2>/dev/null)" "aaaaaaa1" || return 1
+  assert_eq "its terminal" "$(cat "${st}/term/aaaaaaa1" 2>/dev/null)" "${tp}" || return 1
+  panes_of "$(e2e_inner p_q)" | grep -qw -- "${tp}" || { fail "its terminal is gone once the other was $1"; return 1; }
+}
+
 # Shutdown closes every view, not only the one it is asked in: the other
 # project's server and its state go too. Nothing else under the state root is
 # touched, and Claude is not asked to stop anything.
@@ -4299,6 +4502,10 @@ main() {
   run_test "below spares other terminals"   test_below_spares_other_terminals
   run_test "below and terminals"            test_below_terminals
   run_test "menu has X and S"               test_menu_below
+  run_test "alike projects in the list"     test_alike_projects_in_list
+  run_test "project names by path"          test_project_names_by_path
+  run_test "state dir per project"          test_state_dir_per_project
+  run_test "state dir claimed at once"      test_state_dir_claimed_at_once
 
   run_test "footer note"                    test_footer_note
   run_test "no sessions view"               test_no_sessions_view
@@ -4378,6 +4585,8 @@ main() {
   run_test "new session in another project" test_e2e_new_in_other_project
   run_test "menu X and S, typed"            test_e2e_below
   run_test "stop ends the other terminal"   test_e2e_stop_ends_other_terminal
+  run_test "projects with alike paths"      test_e2e_alike_projects
+  run_test "alike paths, shared before"     test_e2e_alike_projects_shared_before
   run_test "shutdown closes every view"     test_e2e_shutdown_closes_every_view
 
   echo ""

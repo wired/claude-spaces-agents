@@ -353,6 +353,20 @@ settle() {
   sleep 0.6
 }
 
+# attach_client — attach a terminal to the tests' own server: a pane of the outer
+# server, which every reset ends. Not with the stand-in shell: tmux runs the
+# command through it.
+attach_client() {
+  local i
+  SHELL=/bin/bash tmux -L "${E2E_OUTER}" -f /dev/null new-session -d -s o -x 120 -y 41 \
+    "env -u TMUX tmux -L ${TMUX_SERVER} attach-session"
+  for ((i = 0; i < 40; i++)); do
+    [[ "$(_tmux display-message -p -t "${PICKER_PANE}" '#{session_attached}')" == "1" ]] && return 0
+    sleep 0.05
+  done
+  fail "no terminal attached to the test server"
+}
+
 # One scan's worth of looking at the client pane.
 look() {
   cs_refresh_pane_cache
@@ -618,6 +632,11 @@ e2e_picker_text() {
   tmux -L "$(e2e_inner "$1")" capture-pane -p -t "$(cat "$(e2e_state "$1")/picker_pane")" 2>/dev/null
 }
 
+# The same, with the colour sequences
+e2e_picker_colors() {
+  tmux -L "$(e2e_inner "$1")" capture-pane -e -p -t "$(cat "$(e2e_state "$1")/picker_pane")" 2>/dev/null
+}
+
 # ── Setup / teardown ─────────────────────────────
 cs_test_setup() {
   TEST_TMP=$(mktemp -d)
@@ -697,6 +716,7 @@ cs_test_reset() {
   rm -f "${STATE_DIR}/displayed" "${STATE_DIR}/new_session" "${STATE_DIR}/poll.err"
   rm -f "${STATE_DIR}/switch_target" "${STATE_DIR}/pending_load"
   rm -f "${CS_STATE_ROOT}/agents.json"
+  CACHE_READ=""
   : > "${CONFIG_FILE}"
   : > "${PROJECT_NAMES_FILE}"
 
@@ -2008,6 +2028,7 @@ test_mark_seen_clears_unseen() {
   cs_poll 1 || { fail "poll failed"; return 1; }
   cs_rescan
   [[ -v "UNSEEN_SET[aaaaaaa1]" ]] || { fail "not flagged to begin with"; return 1; }
+  SESSION_ATTACHED=1
   cs_mark_seen aaaaaaa1
   cs_rescan
   [[ ! -v "UNSEEN_SET[aaaaaaa1]" ]] || { fail "still flagged after being looked at"; return 1; }
@@ -2022,12 +2043,62 @@ test_seen_needs_window_focus() {
   fake_add aaaaaaa1 done idle "alpha"
   cs_poll 1 || { fail "poll failed"; return 1; }
   cs_show_session aaaaaaa1 || { fail "show failed"; return 1; }
+  attach_client || return 1
   WINDOW_FOCUSED=0
   cs_tick
   [[ ! -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "marked seen while the window had no focus"; return 1; }
   WINDOW_FOCUSED=1
   cs_tick
   [[ -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "not marked seen with the window focused"; return 1; }
+}
+
+# A picker in the background still has a shown session, and the last it heard of
+# its window is that it has focus. Nobody is looking, so nothing is marked: not by
+# a scan, and not when the session stops being shown.
+test_seen_needs_client() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_show_session aaaaaaa1 || { fail "show failed"; return 1; }
+  cs_tick
+  [[ ! -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "a scan marked it seen with nobody attached"; return 1; }
+  cs_show_welcome
+  [[ ! -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "marked seen as it left, with nobody attached"; return 1; }
+}
+
+# The session on screen was looked at until the terminal leaves, also when keys
+# held the scans off and it finished since the last one. A hop marks it, and so
+# does detaching.
+test_leaving_is_a_last_look() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_show_session aaaaaaa1 || { fail "show failed"; return 1; }
+  SESSION_ATTACHED=1
+  cs_switch_to_project "/work/other"
+  [[ -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "a hop did not mark what it left"; return 1; }
+  rm -f "${SEEN_DIR}/aaaaaaa1"
+  cs_detach
+  [[ -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "detaching did not mark what it left"; return 1; }
+}
+
+# A hop that asks for a session finds another one on screen. That one is not
+# marked as seen: not by a scan that comes before the request is read, and not
+# when it makes room. The next switch marks what it leaves, as always.
+test_hop_is_not_a_look() {
+  fake_add aaaaaaa1 done idle "alpha"
+  fake_add aaaaaaa2 done idle "beta"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  cs_show_session aaaaaaa1 || { fail "show failed"; return 1; }
+  attach_client || return 1
+  echo "aaaaaaa2" > "${STATE_DIR}/pending_load"
+  cs_tick
+  assert_eq "attached" "${SESSION_ATTACHED}" "1" || return 1
+  [[ ! -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "the scan before the request marked it seen"; return 1; }
+  cs_consume_pending_load
+  assert_eq "shown" "${SHOWN}" "aaaaaaa2" || return 1
+  [[ ! -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "making room for the request marked it seen"; return 1; }
+  cs_show_session aaaaaaa1 || { fail "second show failed"; return 1; }
+  [[ -e "${SEEN_DIR}/aaaaaaa2" ]] || { fail "a switch after the hop did not mark what it left"; return 1; }
 }
 
 # seen/ is swept: a file whose session has been gone for five successful polls is
@@ -2958,6 +3029,71 @@ test_poll_only_while_attached() {
   assert_eq "polled again too early" "${AG_IDS[*]}" "aaaaaaa1"
 }
 
+# With nobody attached the picker follows the list the others fetch: it reads the
+# shared cache when that has changed, whatever its age, and does not ask Claude.
+# An unchanged one is not read again; a second write in the same second is. Once
+# someone is attached it asks at once, however fresh that last read is.
+test_background_follows_shared_list() {
+  local cache="${CS_STATE_ROOT}/agents.json" now
+  now=$(date +%s)
+  POLL_INTERVAL=3
+  SESSION_ATTACHED=0
+  touch "${FAKE_CLAUDE_DIR}/fail"
+  fake_add aaaaaaa1 done idle "alpha"
+  cp "${FAKE_CLAUDE_DIR}/list.json" "${cache}"
+  touch -d "@$((now - 100))" "${cache}"
+  cs_poll_tick
+  assert_eq "read from the cache" "${AG_IDS[*]}" "aaaaaaa1" || return 1
+  # the same file with other content: only a read would show it
+  echo '[]' > "${cache}"
+  touch -d "@$((now - 100))" "${cache}"
+  cs_poll_tick
+  assert_eq "an unchanged file was read again" "${AG_IDS[*]}" "aaaaaaa1" || return 1
+  # the fake fails, and the next list that is read clears the error
+  assert_eq "Claude was asked" "${POLL_ERROR}" "" || return 1
+
+  # written as the picker writes it, and with the same mtime
+  fake_add aaaaaaa2 done idle "beta"
+  cp "${FAKE_CLAUDE_DIR}/list.json" "${cache}.new"
+  touch -d "@$((now - 100))" "${cache}.new"
+  mv "${cache}.new" "${cache}"
+  cs_poll_tick
+  assert_eq "read once it was written" "${AG_IDS[*]}" "aaaaaaa1 aaaaaaa2" || return 1
+
+  rm -f "${FAKE_CLAUDE_DIR}/fail"
+  fake_add aaaaaaa3 done idle "gamma"
+  SESSION_ATTACHED=1
+  cs_poll_tick
+  assert_eq "asked at once when attached" "${AG_IDS[*]}" "aaaaaaa1 aaaaaaa2 aaaaaaa3"
+}
+
+# Every picker in the background reads the same list. With nobody attached it is
+# drawn and nothing is ended on it: not the displayed session's view, not a
+# terminal, not a seen file. With someone attached the view goes at once.
+test_background_ends_nothing() {
+  local cache="${CS_STATE_ROOT}/agents.json" tp i
+  fake_add aaaaaaa1 done idle "alpha"
+  fake_add aaaaaaa2 done idle "beta"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  tp=$(term_pane_of aaaaaaa1)
+  seen_at aaaaaaa1 "$(date +%s)"
+  fake_drop aaaaaaa1
+  for i in 1 2 3 4 5 6; do
+    cp "${FAKE_CLAUDE_DIR}/list.json" "${cache}.new"
+    touch -d "@$((1700000000 + i))" "${cache}.new"
+    mv "${cache}.new" "${cache}"
+    cs_tick
+  done
+  assert_eq "drawn" "${AG_IDS[*]}" "aaaaaaa2" || return 1
+  assert_eq "still displayed" "${DISPLAYED}" "aaaaaaa1" || return 1
+  pane_is_alive "${tp}" || { fail "the terminal was killed"; return 1; }
+  [[ -e "${SEEN_DIR}/aaaaaaa1" ]] || { fail "the seen file was swept"; return 1; }
+  attach_client || return 1
+  cs_tick
+  assert_eq "displayed once attached" "${DISPLAYED}" ""
+}
+
 # Another picker refreshed the shared cache moments ago: use it instead of
 # asking Claude again. A forced refresh always asks.
 test_poll_cache_shared() {
@@ -3322,6 +3458,65 @@ test_e2e_hop() {
   tmux -L "$(e2e_inner a)" has-session 2>/dev/null || { fail "the first project's server was ended by the hop"; return 1; }
 }
 
+# Two projects and one terminal. The picker that is left in the background goes on
+# drawing the current list. The session it still shows finishes there: it is
+# flagged in the picker in front, and stays flagged when a hop asks for another
+# session of that project.
+test_e2e_background_picker() {
+  local PROJECTS_DIR="${TEST_TMP}/e2e/home/.claude/projects"
+  mkdir -p "${PROJECTS_DIR}/proj"
+  fake_add bbbbbbb1 working busy "Over there" "$(e2e_project b)"
+  e2e_launch b
+  e2e_wait_up b || { fail "the picker never came up"; return 1; }
+  local i stb inner seen bell=$'\e[31m'
+  stb=$(e2e_state b)
+  seen="${TEST_TMP}/e2e/home/.local/share/claude-spaces-agents/seen/bbbbbbb1"
+  inner=$(e2e_inner b)
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text b | grep -q "Over there" && break
+    sleep 0.1
+  done
+  e2e_keys b 1
+  wait_for "${stb}/displayed" || { fail "the session was not shown"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    [[ -e "${seen}" ]] && break
+    sleep 0.1
+  done
+  [[ -e "${seen}" ]] || { fail "the session on screen was not marked seen"; return 1; }
+
+  # the terminal goes to the other project, and then the session finishes
+  e2e_launch a
+  e2e_wait_up a || { fail "the second picker never came up"; return 1; }
+  assert_eq "terminals on the first project" \
+    "$(tmux -L "${inner}" display-message -p '#{session_attached}')" "0" || return 1
+  sleep 2
+  fake_transcript bbbbbbb1 "$(date +%s)"
+  fake_set bbbbbbb1 done idle
+  fake_add bbbbbbb2 done idle "Newcomer" "$(e2e_project b)"
+  for ((i = 0; i < 80; i++)); do
+    e2e_picker_text b | grep -q "Newcomer" && break
+    sleep 0.1
+  done
+  e2e_picker_text b | grep -q "Newcomer" || { fail "the picker in the background kept its old list"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_colors a | grep -qF "${bell}Over there" && break
+    sleep 0.1
+  done
+  e2e_picker_colors a | grep -qF "${bell}Over there" \
+    || { fail "a session that finished in the background project is not flagged"; return 1; }
+
+  # hop there for the other session
+  e2e_keys a 2
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(cat "${stb}/displayed")" == "bbbbbbb2" ]] && break
+    sleep 0.1
+  done
+  assert_eq "displayed after the hop" "$(cat "${stb}/displayed")" "bbbbbbb2" || return 1
+  sleep 3
+  e2e_picker_colors b | grep -qF "${bell}Over there" \
+    || { fail "the hop for another session took the flag away"; return 1; }
+}
+
 # New session with the cursor on another project: the picker hops there, and
 # that project's picker starts the session, in its own directory.
 test_e2e_new_in_other_project() {
@@ -3468,6 +3663,9 @@ main() {
   run_test "unseen rules"                   test_unseen_rules
   run_test "mark seen clears unseen"        test_mark_seen_clears_unseen
   run_test "seen needs window focus"        test_seen_needs_window_focus
+  run_test "seen needs a client"            test_seen_needs_client
+  run_test "a hop is not a look"            test_hop_is_not_a_look
+  run_test "leaving is a last look"         test_leaving_is_a_last_look
   run_test "seen sweep"                     test_seen_sweep
 
   run_test "hop writes switch_target"       test_hop_writes_switch_target
@@ -3505,6 +3703,8 @@ main() {
   run_test "sort memo per project"          test_sort_memo_per_project
   run_test "pane cache"                     test_pane_cache
   run_test "poll only while attached"       test_poll_only_while_attached
+  run_test "background follows shared list" test_background_follows_shared_list
+  run_test "background ends nothing"        test_background_ends_nothing
   run_test "poll cache shared"              test_poll_cache_shared
   run_test "read state into"                test_read_state_into
   run_test "scripts injection safe"         test_scripts_injection_safe
@@ -3523,6 +3723,7 @@ main() {
   run_test "compatibility gate"             test_e2e_compat_gate
   run_test "parking keeps terminal size"    test_e2e_parking_keeps_terminal_size
   run_test "hop to another project"         test_e2e_hop
+  run_test "picker in the background"       test_e2e_background_picker
   run_test "new session in another project" test_e2e_new_in_other_project
   run_test "shutdown closes every view"     test_e2e_shutdown_closes_every_view
 

@@ -699,6 +699,37 @@ load_breaks << 'BREAKS'
 -   if [[ -n "${SHOWN}" ]] && ((WINDOW_FOCUSED)); then
 +   if [[ -n "${SHOWN}" ]]; then
 
+@@ a session counts as seen with nobody attached | test_seen_needs_client test_e2e_background_picker
+-   ((SESSION_ATTACHED > 0 && !SEEN_HOLD)) || return 0
++   ((!SEEN_HOLD)) || return 0
+
+@@ the session a hop makes room for counts as seen | test_hop_is_not_a_look
+-   ((SESSION_ATTACHED > 0 && !SEEN_HOLD)) || return 0
++   ((SESSION_ATTACHED > 0)) || return 0
+
+@@ a scan before the hop's request is read marks the old session seen | test_hop_is_not_a_look
+-   [[ ! -f "${STATE_DIR}/pending_load" ]] || return 0
+
+@@ a hop for another session takes the flag away | test_hop_is_not_a_look test_e2e_background_picker
+-   ((SESSION_ATTACHED > 0 && !SEEN_HOLD)) || return 0
+-   [[ ! -f "${STATE_DIR}/pending_load" ]] || return 0
++   ((SESSION_ATTACHED > 0)) || return 0
+
+@@ a hop does not mark the session it leaves | test_leaving_is_a_last_look
+-   cs_detach
+- }
++   _tmux detach-client 2>/dev/null || true
++ }
+
+@@ detaching does not mark the session on screen | test_leaving_is_a_last_look
+-   [[ -n "${SHOWN}" ]] && cs_mark_seen "${SHOWN}"
+-   _tmux detach-client 2>/dev/null || true
++   _tmux detach-client 2>/dev/null || true
+
+@@ after a hop nothing is marked seen any more | test_hop_is_not_a_look
+-   local SEEN_HOLD=1
++   SEEN_HOLD=1
+
 @@ a seen file is swept after one poll | test_seen_sweep
 -     if ((SEEN_ABSENT[${id}] >= 5)); then
 +     if ((SEEN_ABSENT[${id}] >= 1)); then
@@ -975,8 +1006,50 @@ load_breaks << 'BREAKS'
 @@ the number of attached clients is not read | test_pane_cache
 -     [[ "${_last##* }" =~ ^[0-9]+$ ]] && SESSION_ATTACHED="${_last##* }"
 
-@@ the list is refreshed with nobody attached | test_poll_only_while_attached
--   ((SESSION_ATTACHED > 0)) || return 0
+@@ Claude is asked with nobody attached | test_poll_only_while_attached test_background_follows_shared_list
+-     written=$(_cs_stat_id "${cache}" 2>/dev/null) || return 1
+-     [[ "${written}" != "${CACHE_READ}" ]] || return 1
+-     CACHE_READ="${written}"
+-     { json=$(< "${cache}"); } 2>/dev/null
+-     [[ -n "${json}" ]] || return 1
+-     from_cache=1
++     written=$(_cs_stat_id "${cache}" 2>/dev/null)
++     if [[ -n "${written}" && "${written}" != "${CACHE_READ}" ]]; then
++       CACHE_READ="${written}"
++       json=$(< "${cache}")
++       from_cache=1
++     fi
+
+@@ with nobody attached the list is left as it was | test_background_follows_shared_list test_e2e_background_picker
+-     cs_poll 2 || true
+-     return 0
++     return 0
+
+@@ with nobody attached an unchanged list is read again | test_background_follows_shared_list
+-     [[ "${written}" != "${CACHE_READ}" ]] || return 1
+
+@@ with nobody attached a second write in one second is missed | test_background_follows_shared_list
+-     [[ "${written}" != "${CACHE_READ}" ]] || return 1
++     [[ "${written%%:*}" != "${CACHE_READ%%:*}" ]] || return 1
+
+@@ with nobody attached the displayed session goes to welcome | test_background_ends_nothing
+-   if ((SESSION_ATTACHED > 0)) && [[ -n "${DISPLAYED}" && -z "${POLL_ERROR}" ]] && ((POLLED)) && [[ ! -v "AG_STATE[${DISPLAYED}]" ]]; then
++   if [[ -n "${DISPLAYED}" && -z "${POLL_ERROR}" ]] && ((POLLED)) && [[ ! -v "AG_STATE[${DISPLAYED}]" ]]; then
+
+@@ a displayed session that was removed elsewhere stays | test_background_ends_nothing
+-   if ((SESSION_ATTACHED > 0)) && [[ -n "${DISPLAYED}" && -z "${POLL_ERROR}" ]] && ((POLLED)) && [[ ! -v "AG_STATE[${DISPLAYED}]" ]]; then
++   if false; then
+
+@@ with nobody attached a terminal is swept | test_background_ends_nothing
+-   ((${1:-0} == 2)) || cs_term_sweep
++   cs_term_sweep
+
+@@ with nobody attached a seen file is swept | test_background_ends_nothing
+-   ((${1:-0} == 2)) && return 0
+
+@@ the first poll after attaching waits for the interval | test_background_follows_shared_list
+-   ((force == 2)) || LAST_POLL=${now}
++   LAST_POLL=${now}
 
 @@ the poll interval is ignored | test_poll_only_while_attached
 -   ((now - LAST_POLL >= POLL_INTERVAL)) || return 0
@@ -987,8 +1060,8 @@ load_breaks << 'BREAKS'
 -       [[ -n "${json}" ]] && from_cache=1
 
 @@ a forced refresh reads the cache | test_poll_cache_shared
--   if ((!force)) && [[ -f "${cache}" ]]; then
-+   if [[ -f "${cache}" ]]; then
+-   elif ((!force)) && [[ -f "${cache}" ]]; then
++   elif [[ -f "${cache}" ]]; then
 
 @@ a missing state file leaves the old value | test_read_state_into
 -   printf -v "$1" '%s' "${_v}"
@@ -1044,7 +1117,7 @@ load_breaks << 'BREAKS'
 +   if ! out=$(true); then
 
 @@ Q does not detach | test_e2e_launch_detach_reattach
--           Q) _tmux detach-client ;;
+-           Q) cs_detach ;;
 +           Q) : ;;
 
 @@ title recording is left as the user's tmux.conf set it | test_e2e_launch_detach_reattach

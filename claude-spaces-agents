@@ -93,6 +93,8 @@ CS_PREFIX=""
 declare -gA BIND_OVERRIDES=()
 declare -gA JUMP_SLOT=()
 declare -gA JUMP_TARGET=()
+declare -gA MARKED=()
+MARK_LAST=-1
 # ── Color defaults (terminal-safe ANSI) ──────────
 CS_CLR_HEADER_BG='\e[7m'
 CS_CLR_ACTIVE='\e[1;32m'
@@ -322,6 +324,8 @@ cs_help_text() {
   echo "    h/l            Move between panes"
   echo "    /              Search sessions"
   echo "    :              Command menu"
+  echo "    :X             Stop this session and those below"
+  echo "    :S             Delete the stopped ones from here down"
   echo "    ?              Help      Q  Detach    R  Reload"
   echo "  Prefix keys (from any pane):"
   echo "    hjkl, Arrows   Pane movement"
@@ -536,7 +540,7 @@ declare -gA PROJECT_NAMES
 declare -gA SORT_MEMO_IN SORT_MEMO_OUT
 # The last list Claude gave us, keyed by job id
 AG_IDS=()
-declare -gA AG_STATE AG_STATUS AG_SID AG_CWD AG_NAME AG_STARTED
+declare -gA AG_STATE AG_STATUS AG_SID AG_CWD AG_NAME AG_STARTED AG_PID
 # Transcript bookkeeping, keyed by job id: path, mtime at the last read, last
 # activity (epoch) and where that came from ("record" or "mtime")
 declare -gA AG_TPATH AG_TMTIME AG_ACT AG_ACT_SRC
@@ -719,7 +723,8 @@ cs_agents_refresh() {
   local rows
   if ! rows=$(jq -r '.[] | select(.kind == "background")
         | [.id, (.state // ""), (.status // ""), (.sessionId // ""), (.cwd // ""),
-           ((.startedAt // 0) | tostring), ((.name // "") | gsub("[[:cntrl:]]"; " "))]
+           ((.startedAt // 0) | tostring), ((.pid // "") | tostring),
+           ((.name // "") | gsub("[[:cntrl:]]"; " "))]
         | join("\u001f")' <<< "${json}" 2>/dev/null); then
     POLL_ERROR="could not read the session list from claude"
     return 1
@@ -731,9 +736,9 @@ cs_agents_refresh() {
   POLL_ERROR=""
   POLLED=1
   AG_IDS=()
-  AG_STATE=(); AG_STATUS=(); AG_SID=(); AG_CWD=(); AG_NAME=(); AG_STARTED=()
-  local id state status sid cwd started name
-  while IFS=$'\x1f' read -r id state status sid cwd started name; do
+  AG_STATE=(); AG_STATUS=(); AG_SID=(); AG_CWD=(); AG_NAME=(); AG_STARTED=(); AG_PID=()
+  local id state status sid cwd started pid name
+  while IFS=$'\x1f' read -r id state status sid cwd started pid name; do
     # These end up in command lines: nothing but the expected shapes gets through.
     [[ "${id}" =~ ${ID_RE} ]] || continue
     [[ "${sid}" =~ ${UUID_RE} ]] || sid=""
@@ -744,6 +749,7 @@ cs_agents_refresh() {
     AG_SID["${id}"]="${sid}"
     AG_CWD["${id}"]="${cwd}"
     AG_STARTED["${id}"]="${started}"
+    AG_PID["${id}"]="${pid}"
     AG_NAME["${id}"]="${name}"
   done <<< "${rows}"
   return 0
@@ -1179,11 +1185,13 @@ MENU_LABELS=()
 cs_menu_init() {
   # Stop and Remove are for a session, of this project or of another
   if [[ "${ENTRIES_TYPE[${SELECTED}]:-}" == "local" || "${ENTRIES_TYPE[${SELECTED}]:-}" == "remote" ]]; then
-    MENU_KEYS=(p x D "" c v d s)
+    MENU_KEYS=(p x D X S "" c v d s)
     MENU_LABELS=(
       "Rename project"
       "Stop"
       "Remove"
+      "Stop this and below"
+      "Delete this and below"
       ""
       "New session"
       "Agent view"
@@ -2453,6 +2461,14 @@ cs_prefix_end() {
   cs_confirm_end "$@"
 }
 
+# Session $1 is about to be ended. When it is shown, go to welcome first, so the
+# dying client's message is not left on screen.
+cs_leave_session() {
+  [[ "$1" == "${SHOWN}" || "$1" == "${DISPLAYED}" ]] || return 0
+  cs_show_welcome
+  _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
+}
+
 # Run `claude stop` or `claude rm` on the selected session after a confirmation.
 # The command's own line goes to the footer: an idle session's row does not
 # change when it is stopped, and `claude rm` can refuse.
@@ -2470,11 +2486,7 @@ cs_confirm_end() {
   local id="${ENTRIES_ID[${SELECTED}]}"
   [[ "${id}" =~ ${ID_RE} ]] || return 0
   cs_confirm "${CS_CLR_PROMPT_WARN}" "${prompt}" || return 0
-  if [[ "${id}" == "${SHOWN}" || "${id}" == "${DISPLAYED}" ]]; then
-    # welcome first, so the dying client's message is not left on screen
-    cs_show_welcome
-    _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
-  fi
+  cs_leave_session "${id}"
   local out
   out=$(cs_claude "${verb}" "${id}" 2>&1) || true
   FOOTER_MSG="${out%%$'\n'*}"
@@ -2483,6 +2495,124 @@ cs_confirm_end() {
     # listed and keeps its terminal.
     [[ -v "AG_STATE[${id}]" ]] || cs_term_kill "${id}"
   fi
+  cs_rescan
+}
+
+# True when session $1 has a process or is getting one. This decides what can be
+# deleted, so it is stricter than the dim look: `status` can be missing for a
+# moment while a process starts, and the shown session is attached, so when it
+# has no process yet one is starting.
+cs_is_open() {
+  [[ "$1" == "${SHOWN}" || -n "${AG_PID[$1]:-}" ]] && return 0
+  ! cs_is_closed "$1" "${AG_STATE[$1]:-}"
+}
+
+# Run `claude stop` or `claude rm` ($1) on the selected session and the ones
+# below it, to the end of its project, after a confirmation. Stop takes the open
+# ones, remove only the closed ones.
+# The menu covers the list, and the list can change under it. So the list is
+# drawn for the question, with the rows it is about marked, and only those are
+# acted on.
+cs_confirm_below() {
+  local verb="$1" i id last working=0
+  local -a ids=()
+  for ((i = SELECTED; i < ${#ENTRIES_ID[@]}; i++)); do
+    # a project's sessions end at the empty row before the next project
+    case "${ENTRIES_TYPE[${i}]}" in
+      local|remote) ;;
+      *) break ;;
+    esac
+    id="${ENTRIES_ID[${i}]}"
+    [[ "${id}" =~ ${ID_RE} ]] || continue
+    if [[ "${verb}" == "rm" ]]; then
+      cs_is_open "${id}" && continue
+    else
+      cs_is_open "${id}" || continue
+      [[ "${AG_STATE[${id}]}" == "working" ]] && working=$((working + 1))
+    fi
+    ids+=("${id}")
+    last=${i}
+  done
+
+  local n=${#ids[@]} prompt doing note
+  if [[ "${verb}" == "rm" ]]; then
+    prompt="Delete ${n} stopped? y/N"
+    doing="Deleting"
+    note="nothing stopped to delete here"
+  else
+    prompt="Stop ${n}? y/N"
+    ((working)) && prompt="Stop ${n} (${working} working)? y/N"
+    doing="Stopping"
+    note="nothing open to stop here"
+  fi
+  if ((n == 0)); then
+    FOOTER_MSG="${note}"
+    return 0
+  fi
+
+  for id in "${ids[@]}"; do
+    MARKED["${id}"]=1
+  done
+  MARK_LAST=${last}
+  cs_picker_render
+  local yes=1
+  cs_confirm "${CS_CLR_PROMPT_DANGER}" "${prompt}" || yes=0
+  MARKED=()
+  MARK_LAST=-1
+  ((yes)) || return 0
+
+  local width k=0
+  width=$(tput cols)
+  local -A tried=()
+  for id in "${ids[@]}"; do
+    k=$((k + 1))
+    cs_render_header_bar "\e[7m${CS_CLR_PROMPT_DANGER}" "${doing} ${k}/${n}" "${width}"
+    if [[ "${verb}" == "rm" ]]; then
+      # `claude rm` stops work without asking, and the session can have been
+      # opened since the list was drawn, from agent view or anywhere else. Only
+      # the list is read here: a full poll also counts the polls a terminal's
+      # session is missing from, and a long batch would run through the five in
+      # a moment.
+      cs_refresh_pane_cache
+      cs_follow
+      cs_agents_refresh 1 || continue
+      [[ -v "AG_STATE[${id}]" ]] || continue
+      cs_is_open "${id}" && continue
+    fi
+    cs_leave_session "${id}"
+    cs_claude "${verb}" "${id}" > /dev/null 2>&1 || true
+    tried["${id}"]=1
+  done
+
+  # What happened is read from the list, as `claude rm` can refuse.
+  if ! cs_poll 1; then
+    cs_rescan
+    return 0
+  fi
+  local ended=0 kept=0 skipped=0
+  for id in "${ids[@]}"; do
+    if [[ ! -v "tried[${id}]" ]]; then
+      skipped=$((skipped + 1))
+    elif [[ ! -v "AG_STATE[${id}]" ]]; then
+      # Only a remove takes the terminal with it. One that is missing for any
+      # other reason is left to the sweep.
+      [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
+      ended=$((ended + 1))
+    elif [[ "${verb}" == "stop" && -z "${AG_STATUS[${id}]:-}${AG_PID[${id}]:-}" ]]; then
+      ended=$((ended + 1))
+    else
+      kept=$((kept + 1))
+    fi
+  done
+  if [[ "${verb}" == "rm" ]]; then
+    note="removed ${ended}"
+    ((skipped)) && note+=", skipped ${skipped}"
+    ((kept)) && note+=", kept ${kept}: D says why"
+  else
+    note="stopped ${ended}"
+    ((kept)) && note+=", ${kept} still open: x says why"
+  fi
+  FOOTER_MSG="${note}"
   cs_rescan
 }
 
@@ -2554,6 +2684,12 @@ cs_render_note() {
   done
 }
 
+# True when session $1, in state $2, has no process: stopped, failed, or idle
+# and put to sleep by Claude.
+cs_is_closed() {
+  [[ "$2" != "working" && -z "${AG_STATUS[$1]:-}" ]]
+}
+
 # How a session's row looks. Sets the variable named $1 to one of:
 #   active   the session the client pane shows
 #   bell     needs input, or finished and not looked at since
@@ -2567,7 +2703,7 @@ cs_row_look() {
     _look="active"
   elif [[ "${status}" == "blocked" ]] || [[ -v "UNSEEN_SET[${id}]" ]]; then
     _look="bell"
-  elif [[ "${status}" != "working" && -z "${AG_STATUS[${id}]:-}" ]]; then
+  elif cs_is_closed "${id}" "${status}"; then
     _look="dormant"
   fi
   printf -v "${_out}" '%s' "${_look}"
@@ -2645,6 +2781,12 @@ cs_picker_render() {
   elif ((SELECTED >= SCROLL + avail)); then
     SCROLL=$((SELECTED - avail + 1))
   fi
+  # A question about several rows: bring the last one into view, as far as the
+  # selected row stays in it
+  if ((MARK_LAST >= SCROLL + avail)); then
+    SCROLL=$((MARK_LAST - avail + 1))
+    ((SCROLL > SELECTED)) && SCROLL=${SELECTED}
+  fi
 
   # Hide cursor, home position (no full clear — paint over to avoid flash)
   printf '\e[?25l\e[H'
@@ -2721,7 +2863,7 @@ cs_picker_render() {
     fi
 
     # Per-type: indent, color, show_age, prefix, index
-    local indent=0 line_color="${CS_CLR_DORMANT}" show_age=1 line_prefix="" idx_prefix="" look=""
+    local indent=0 line_color="${CS_CLR_DORMANT}" show_age=1 line_prefix="" idx_prefix="" look="" marked=0
     case "${entry_type}" in
       local|remote)
         cs_row_look look "${id}" "${status}"
@@ -2750,6 +2892,14 @@ cs_picker_render() {
           elif [[ -z "${line_prefix}" ]]; then
             idx_prefix="  "
           fi
+        fi
+        if [[ -v "MARKED[${id}]" ]]; then
+          # the question in the top bar is about this row
+          marked=1
+          line_color="${CS_CLR_PROMPT_DANGER}"
+          indent=0
+          line_prefix=""
+          idx_prefix="× "
         fi
         ;;
       project)
@@ -2791,7 +2941,7 @@ cs_picker_render() {
       line_color='\e[1m'"${line_color}"
     fi
     local idx_color="${CS_CLR_CHROME}"
-    [[ -n "${sel_bg}" ]] && idx_color="${line_color}"
+    [[ -n "${sel_bg}" ]] || ((marked)) && idx_color="${line_color}"
     if ((show_age)); then
       printf '%s%b%s\e[0m%b%b%s%-*.*s%4s' "${indent_str}" "${idx_color}" "${idx_prefix}" "${sel_bg}" "${line_color}" "${line_prefix}" "${name_width}" "${name_width}" "${name}" "${age}"
     else
@@ -2920,6 +3070,8 @@ cs_picker_loop() {
           p) MENU_ACTIVE=0; cs_rename_project; DIRTY=1 ;;
           x) MENU_ACTIVE=0; cs_confirm_end stop "Stop? y/N"; DIRTY=1 ;;
           D) MENU_ACTIVE=0; cs_confirm_end rm "Remove (stops work)? y/N"; DIRTY=1 ;;
+          X) MENU_ACTIVE=0; cs_confirm_below stop; DIRTY=1 ;;
+          S) MENU_ACTIVE=0; cs_confirm_below rm; DIRTY=1 ;;
           c) MENU_ACTIVE=0; cs_route_action new ;;
           v) MENU_ACTIVE=0; cs_route_action agents ;;
           d) MENU_ACTIVE=0; _tmux detach-client ;;

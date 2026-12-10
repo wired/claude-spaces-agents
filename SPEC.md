@@ -446,6 +446,8 @@ terminal keys, rename project, detach, reload, config).
 | Agent view | `:v`, prefix `v` | in the cursor's project: run `claude agents` in the client pane; `/resume` brings back older conversations |
 | Stop | `:x`, prefix `x` | confirm, `claude stop <id>` on the cursor's session; its terminal is kept |
 | Remove | `:D`, prefix `D` | confirm, saying that work in progress is stopped; `claude rm <id>` on the cursor's session; on success its terminal is killed |
+| Stop this and below | `:X` | confirm, `claude stop <id>` on every open session from the cursor's row to the end of its project |
+| Delete this and below | `:S` | confirm, `claude rm <id>` on every closed session in the same range; open ones are left alone |
 | Shutdown | `:s`, prefix `s` | confirm, saying that terminals die when any view has one; kill every project's tmux server; sessions keep running |
 
 - **Prefix `a` is not taken.** As in claude-spaces it types a literal grave, for users whose
@@ -470,6 +472,30 @@ terminal keys, rename project, detach, reload, config).
   screen if it was showing the session. It kills the terminal once the session has been missing
   from five polls (§ Terminals), and it polls only while a client is attached: the terminal
   lives until that project is next opened.
+- **This and below.** `:X` and `:S` act on the cursor's row and the rows after it, up to the last
+  session of that project, whatever the project. They are in the menu of a session row only: the
+  first session of a project is the whole project. They have no prefix key.
+  - Closed means no process, whatever the colour of the row: a session in the bell colour, not
+    looked at since it finished or waiting for an answer, is closed when it has none. This is
+    stricter than the rule for a dim row, because it decides what is deleted. A session with a
+    `pid` and no `status` yet is starting, and is open. So is one that is `working` with neither.
+    The shown session is always open: it is attached, so when it has no process yet one is
+    starting.
+  - `:X` takes the open sessions, at work or not, and the question says how many are working.
+    `:S` takes only the closed ones, so work in progress is never deleted.
+  - The question is asked over the list, not over the menu: the menu covers the list, and the
+    list can change under it. The rows it is about are marked with `×` and drawn in the colour of
+    the shutdown question. Only those are acted on. The list scrolls to bring them into view, as
+    far as the cursor's row stays in it. When more are marked than fit, the number in the
+    question covers the rest.
+  - Before each `claude rm` the list and the client pane's title are read again. A session that
+    is open by then, or is not listed, is skipped. So is every session while the list cannot be
+    read.
+  - The top bar counts while it runs. The note after it is read from the list, not from the
+    commands: `removed 2, skipped 1, kept 1: D says why`. A kept session is one `claude rm`
+    refused; `D` on it shows Claude's reason.
+  - The question does not mention terminals. A deleted session's terminal is killed, as with
+    Remove. One whose session is only missing from the list is left to the sweep (§ Terminals).
 - **Shutdown closes every view.** With one list for every project the servers are plumbing, and
   which projects have one is not shown. Shutdown ends them all: every tmux server whose socket
   is named `csa-*` in tmux's socket directory, and every directory under the state root that
@@ -699,6 +725,9 @@ roughly 15% of a core per picker.
   must never raise a bell.
 - **Removing a session on stale state.** `claude rm` stops work without asking. Check on a fresh
   poll, right before the call.
+- **A full poll for every session of a batch.** Each one counts towards the five a terminal's
+  session may be missing from (§ Terminals). In a batch they pass in a moment. Read only the list
+  between two commands, and poll once at the end.
 - **`--cwd` for scoping.** It is a prefix match.
 - **One list for every picker.** Nothing a picker has of its own may enter a sort key: not
   `$PWD`, not the cursor. If it does, the list changes at every hop again (§ Projects).
@@ -803,6 +832,10 @@ Not verified:
   sessions.
 - **The idle reaper.** It acts after about an hour. Its effect on the transcript is inferred from
   `claude stop`.
+- **`claude stop` on a session that is not done.** It should end up `stopped`: a session that
+  never got a prompt was found in that state, with no reboot since it started. Stopping one at
+  work was not tried. `:X` does not depend on it: no process is what counts as stopped. If such
+  a session stayed `working`, `:S` would leave it alone.
 - **Older versions.** Only 2.1.325 was tested, so that is the preflight minimum.
 
 ## Open questions

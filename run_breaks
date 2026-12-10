@@ -251,8 +251,8 @@ load_breaks << 'BREAKS'
 +     [[ -n "${id}" ]] || continue
 
 @@ control characters stay in names | test_name_control_chars_stripped
--            ((.startedAt // 0) | tostring), ((.name // "") | gsub("[[:cntrl:]]"; " "))]
-+            ((.startedAt // 0) | tostring), (.name // "")]
+-            ((.name // "") | gsub("[[:cntrl:]]"; " "))]
++            (.name // "")]
 
 @@ a failed poll empties the list | test_poll_failure_keeps_list
 -       [[ -n "${POLL_ERROR}" ]] || POLL_ERROR="claude agents --json failed"
@@ -355,9 +355,9 @@ load_breaks << 'BREAKS'
 -     [[ "${look}" != "dormant" ]] || continue
 +     continue
 
-@@ only stopped and failed sessions are dim | test_row_look test_stop_shows_feedback
--   elif [[ "${status}" != "working" && -z "${AG_STATUS[${id}]:-}" ]]; then
-+   elif [[ "${status}" == "stopped" || "${status}" == "failed" ]]; then
+@@ only stopped and failed sessions are dim | test_row_look test_stop_shows_feedback test_delete_below
+-   [[ "$2" != "working" && -z "${AG_STATUS[$1]:-}" ]]
++   [[ "$2" == "stopped" || "$2" == "failed" ]]
 
 # ── the client pane ──────────────────────────────
 
@@ -533,6 +533,140 @@ load_breaks << 'BREAKS'
 @@ the shutdown question does not mention a terminal in another view | test_shutdown_prompt
 -   for f in "${STATE_DIR}"/term/* "${CS_STATE_ROOT}"/*/term/*; do
 +   for f in "${STATE_DIR}"/term/*; do
+
+@@ a session is ended while its client is still on screen | test_stop_shows_feedback test_below_shown_session
+-   cs_show_welcome
+-   _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
++   :
+
+@@ stop and delete below do not wait for a yes | test_stop_below test_delete_below
+-   ((yes)) || return 0
++   :
+
+@@ below goes on into the next project | test_stop_below test_delete_below
+-       local|remote) ;;
+-       *) break ;;
++       local|remote) ;;
++       *) continue ;;
+
+@@ below starts above the cursor | test_stop_below test_delete_below
+-   for ((i = SELECTED; i < ${#ENTRIES_ID[@]}; i++)); do
++   for ((i = 1; i < ${#ENTRIES_ID[@]}; i++)); do
+
+@@ delete below takes open sessions | test_delete_below
+-     if [[ "${verb}" == "rm" ]]; then
+-       cs_is_open "${id}" && continue
++     if [[ "${verb}" == "rm" ]]; then
++       :
+
+@@ stop below takes closed sessions | test_stop_below
+-       cs_is_open "${id}" || continue
++       :
+
+@@ the question does not say that a session is at work | test_stop_below
+-     ((working)) && prompt="Stop ${n} (${working} working)? y/N"
++     :
+
+@@ delete below does not check a session again | test_delete_below_checks_again
+-       [[ -v "AG_STATE[${id}]" ]] || continue
+-       cs_is_open "${id}" && continue
++       [[ -v "AG_STATE[${id}]" ]] || continue
+
+@@ a session whose process is starting counts as closed | test_delete_below_checks_again
+-   [[ "$1" == "${SHOWN}" || -n "${AG_PID[$1]:-}" ]] && return 0
++   [[ "$1" == "${SHOWN}" ]] && return 0
+
+@@ a batch does not look at what is shown again | test_delete_below_opened_meanwhile
+-       cs_refresh_pane_cache
+-       cs_follow
++       :
+
+@@ delete below goes on when the list cannot be read | test_delete_below_checks_again
+-       cs_agents_refresh 1 || continue
++       cs_agents_refresh 1 || true
+
+@@ delete below removes a session that is gone | test_below_missing_session
+-       [[ -v "AG_STATE[${id}]" ]] || continue
++       :
+
+@@ the check of every session is a full poll | test_below_spares_other_terminals
+-       cs_agents_refresh 1 || continue
++       cs_poll 1 || continue
+
+@@ the top bar does not count during a batch | test_delete_below
+-     cs_render_header_bar "\e[7m${CS_CLR_PROMPT_DANGER}" "${doing} ${k}/${n}" "${width}"
++     :
+
+@@ what could not be ended is counted as ended | test_below_refused
+-       kept=$((kept + 1))
++       ended=$((ended + 1))
+
+@@ what was not tried is counted as refused | test_delete_below_checks_again
+-       skipped=$((skipped + 1))
++       kept=$((kept + 1))
+
+@@ what was stopped is not counted | test_stop_below
+-     elif [[ "${verb}" == "stop" && -z "${AG_STATUS[${id}]:-}${AG_PID[${id}]:-}" ]]; then
++     elif false; then
+
+@@ a question about nothing is asked | test_below_nothing_to_do
+-   if ((n == 0)); then
+-     FOOTER_MSG="${note}"
++   if false; then
++     FOOTER_MSG="${note}"
+
+@@ the shown session counts as closed | test_below_shown_session test_delete_below_opened_meanwhile
+-   [[ "$1" == "${SHOWN}" || -n "${AG_PID[$1]:-}" ]] && return 0
++   [[ -n "${AG_PID[$1]:-}" ]] && return 0
+
+@@ a question about several rows is asked over the menu | test_below_marks test_e2e_below
+-   cs_picker_render
+-   local yes=1
++   local yes=1
+
+@@ the marks stay after the answer | test_below_marks test_e2e_below
+-   MARKED=()
+-   MARK_LAST=-1
+-   ((yes)) || return 0
++   ((yes)) || return 0
+
+@@ the list keeps its place for a question about rows further down | test_below_marks_in_view
+-   if ((MARK_LAST >= SCROLL + avail)); then
++   if false; then
+
+@@ the selected row is scrolled away by the question | test_below_marks_in_view
+-     ((SCROLL > SELECTED)) && SCROLL=${SELECTED}
++     :
+
+@@ a marked row keeps its colour | test_below_marks
+-           line_color="${CS_CLR_PROMPT_DANGER}"
++           :
+
+@@ a marked row is moved by its mark | test_below_marks
+-           indent=0
++           :
+
+@@ a deleted session's terminal is left running by a batch | test_below_terminals
+-       [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
++       :
+
+@@ a stop kills the terminal of a session that is missing once | test_below_missing_session
+-       [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
++       cs_term_kill "${id}"
+
+@@ a session that went missing counts as deleted | test_below_missing_session
+-     if [[ ! -v "tried[${id}]" ]]; then
++     if [[ ! -v "tried[${id}]" && -v "AG_STATE[${id}]" ]]; then
+
+@@ the menu does not offer X and S | test_menu_below
+-     MENU_KEYS=(p x D X S "" c v d s)
++     MENU_KEYS=(p x D "" c v d s)
+
+@@ the menu's X does nothing | test_e2e_below
+-           X) MENU_ACTIVE=0; cs_confirm_below stop; DIRTY=1 ;;
+
+@@ the menu's S does nothing | test_e2e_below
+-           S) MENU_ACTIVE=0; cs_confirm_below rm; DIRTY=1 ;;
 
 # ── what the picker draws ────────────────────────
 
@@ -785,7 +919,7 @@ load_breaks << 'BREAKS'
 -   if [[ "${ENTRIES_TYPE[${SELECTED}]:-}" == "local" || "${ENTRIES_TYPE[${SELECTED}]:-}" == "remote" ]]; then
 +   if [[ "${ENTRIES_TYPE[${SELECTED}]:-}" == "local" ]]; then
 
-@@ the menu has Stop and Remove on a project row | test_stop_remove_other_project
+@@ the menu has Stop and Remove on a project row | test_stop_remove_other_project test_menu_below
 -   if [[ "${ENTRIES_TYPE[${SELECTED}]:-}" == "local" || "${ENTRIES_TYPE[${SELECTED}]:-}" == "remote" ]]; then
 +   if true; then
 

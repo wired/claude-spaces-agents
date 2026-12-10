@@ -76,9 +76,9 @@ another project, or one of its sessions, switches to that project's view.
 |---|---|
 | `Enter`, `Space` | show the session (`Enter` also moves focus to it) |
 | prefix `c`, or `:c` | new background session in the project under the cursor |
-| prefix `x`, or `:x` | stop the session under the cursor |
+| prefix `x`, or `:x` | stop the session under the cursor; its terminal ends with it |
 | prefix `D`, or `:D` | remove the session under the cursor (stops its work) |
-| `:X` | stop every open session from the cursor down, in its project |
+| `:X` | stop every open session from the cursor down, in its project; their terminals end too |
 | `:S` | delete every stopped session from the cursor down, in its project; open ones stay |
 | prefix `v`, or `:v` | agent view of the project under the cursor, where `/resume` brings back older conversations |
 | prefix `` ` `` | the session's terminal: open it, then switch focus |

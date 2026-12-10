@@ -2032,6 +2032,32 @@ cs_term_kill() {
   cs_term_forget "${id}"
 }
 
+# Session $1 of project $2 was ended here: kill its terminal. Another project's
+# is in that project's own server, and its picker drops the rest of the state on
+# its next scan, as when a shell exits.
+cs_term_end() {
+  local id="$1" proj="$2"
+  [[ "${id}" =~ ${ID_RE} ]] || return 0
+  if [[ "${proj}" == "${PWD}" ]]; then
+    cs_term_kill "${id}"
+    return 0
+  fi
+  [[ -n "${proj}" ]] || return 0
+  local dir srv path="" picker="" pid="" tp=""
+  dir="${CS_STATE_ROOT}/$(cs_sanitize_path "${proj}")"
+  srv=$(cs_server_name "${proj}")
+  # Pane IDs start over in every server, so the state has to be this project's
+  # (/a/b_c and /a/b-c share a directory) and this server's: its picker runs there.
+  { path=$(< "${dir}/project_path"); } 2>/dev/null
+  { picker=$(< "${dir}/picker_pane"); } 2>/dev/null
+  { pid=$(< "${dir}/picker_pid"); } 2>/dev/null
+  { tp=$(< "${dir}/term/${id}"); } 2>/dev/null
+  [[ "${path}" == "${proj}" && -n "${pid}" ]] || return 0
+  [[ "${picker}" =~ ^%[0-9]+$ && "${tp}" =~ ^%[0-9]+$ ]] || return 0
+  [[ "$(TMUX_SERVER="${srv}" _tmux display-message -p -t "${picker}" '#{pane_pid}' 2>/dev/null)" == "${pid}" ]] || return 0
+  TMUX_SERVER="${srv}" _tmux kill-pane -t "${tp}" 2>/dev/null || true
+}
+
 # Drop the state of terminals whose shell has exited: closing the shell closes
 # the terminal. Needs a fresh cs_refresh_pane_cache.
 cs_term_reconcile() {
@@ -2469,12 +2495,39 @@ cs_leave_session() {
   _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
 }
 
+# True when `claude $1` has ended session $2, going by the list. A removed one is
+# gone from it. A stopped one is still in it, and closed: one that is missing
+# proves nothing.
+cs_has_ended() {
+  if [[ "$1" == "rm" ]]; then
+    [[ ! -v "AG_STATE[$2]" ]]
+  else
+    [[ -v "AG_STATE[$2]" ]] && ! cs_is_open "$2"
+  fi
+}
+
+# Read the list until the sessions $@, just stopped, are closed, for about two
+# seconds at most. A process can be listed for a moment after the command
+# returns, and what is listed decides whether its terminal goes.
+cs_wait_stopped() {
+  local n id left
+  for ((n = 0; n < 10; n++)); do
+    cs_agents_refresh 1 || return 0
+    left=0
+    for id in "$@"; do
+      cs_has_ended stop "${id}" || left=1
+    done
+    ((left)) || return 0
+    sleep 0.2
+  done
+}
+
 # Run `claude stop` or `claude rm` on the selected session after a confirmation.
 # The command's own line goes to the footer: an idle session's row does not
 # change when it is stopped, and `claude rm` can refuse.
 # The session may be another project's. Claude takes the id, and that project's
 # picker finds out as it does when a session is ended from outside: it goes to
-# welcome if it was showing it, and sweeps the terminal once it polls again.
+# welcome if it was showing it.
 cs_confirm_end() {
   local verb="$1" prompt="$2"
   local n=${#ENTRIES_ID[@]}
@@ -2487,13 +2540,13 @@ cs_confirm_end() {
   [[ "${id}" =~ ${ID_RE} ]] || return 0
   cs_confirm "${CS_CLR_PROMPT_WARN}" "${prompt}" || return 0
   cs_leave_session "${id}"
-  local out
+  local out proj="${AG_CWD[${id}]%%/.claude/worktrees/*}"
   out=$(cs_claude "${verb}" "${id}" 2>&1) || true
   FOOTER_MSG="${out%%$'\n'*}"
+  [[ "${verb}" == "stop" ]] && cs_wait_stopped "${id}"
   if cs_poll 1; then
-    # Removed for good: its terminal goes with it. A stopped session is still
-    # listed and keeps its terminal.
-    [[ -v "AG_STATE[${id}]" ]] || cs_term_kill "${id}"
+    # its terminal goes with it, unless Claude refused
+    cs_has_ended "${verb}" "${id}" && cs_term_end "${id}" "${proj}"
   fi
   cs_rescan
 }
@@ -2561,7 +2614,8 @@ cs_confirm_below() {
   MARK_LAST=-1
   ((yes)) || return 0
 
-  local width k=0
+  # one project: the range ends with it
+  local width k=0 proj="${AG_CWD[${ids[0]}]%%/.claude/worktrees/*}"
   width=$(tput cols)
   local -A tried=()
   for id in "${ids[@]}"; do
@@ -2585,6 +2639,7 @@ cs_confirm_below() {
   done
 
   # What happened is read from the list, as `claude rm` can refuse.
+  [[ "${verb}" == "stop" ]] && cs_wait_stopped "${ids[@]}"
   if ! cs_poll 1; then
     cs_rescan
     return 0
@@ -2592,13 +2647,10 @@ cs_confirm_below() {
   local ended=0 kept=0 skipped=0
   for id in "${ids[@]}"; do
     if [[ ! -v "tried[${id}]" ]]; then
+      # nothing was run on it: if it is missing, its terminal is the sweep's
       skipped=$((skipped + 1))
-    elif [[ ! -v "AG_STATE[${id}]" ]]; then
-      # Only a remove takes the terminal with it. One that is missing for any
-      # other reason is left to the sweep.
-      [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
-      ended=$((ended + 1))
-    elif [[ "${verb}" == "stop" && -z "${AG_STATUS[${id}]:-}${AG_PID[${id}]:-}" ]]; then
+    elif cs_has_ended "${verb}" "${id}"; then
+      cs_term_end "${id}" "${proj}"
       ended=$((ended + 1))
     else
       kept=$((kept + 1))

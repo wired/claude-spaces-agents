@@ -605,10 +605,6 @@ load_breaks << 'BREAKS'
 -       skipped=$((skipped + 1))
 +       kept=$((kept + 1))
 
-@@ what was stopped is not counted | test_stop_below
--     elif [[ "${verb}" == "stop" && -z "${AG_STATUS[${id}]:-}${AG_PID[${id}]:-}" ]]; then
-+     elif false; then
-
 @@ a question about nothing is asked | test_below_nothing_to_do
 -   if ((n == 0)); then
 -     FOOTER_MSG="${note}"
@@ -646,13 +642,9 @@ load_breaks << 'BREAKS'
 -           indent=0
 +           :
 
-@@ a deleted session's terminal is left running by a batch | test_below_terminals
--       [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
+@@ a batch leaves the terminals of what it ended | test_below_terminals
+-       cs_term_end "${id}" "${proj}"
 +       :
-
-@@ a stop kills the terminal of a session that is missing once | test_below_missing_session
--       [[ "${verb}" == "rm" ]] && cs_term_kill "${id}"
-+       cs_term_kill "${id}"
 
 @@ a session that went missing counts as deleted | test_below_missing_session
 -     if [[ ! -v "tried[${id}]" ]]; then
@@ -989,13 +981,63 @@ load_breaks << 'BREAKS'
 -       cs_term_forget "${id}"
 -     fi
 
-@@ removing a session leaves its terminal | test_term_stop_keeps_remove_kills
--     [[ -v "AG_STATE[${id}]" ]] || cs_term_kill "${id}"
+@@ ending a session leaves its terminal | test_term_ends_with_its_session
+-     cs_has_ended "${verb}" "${id}" && cs_term_end "${id}" "${proj}"
 +     :
 
-@@ stopping a session kills its terminal | test_term_stop_keeps_remove_kills
--     [[ -v "AG_STATE[${id}]" ]] || cs_term_kill "${id}"
-+     cs_term_kill "${id}"
+@@ a session that was not ended loses its terminal | test_term_ends_with_its_session
+-     cs_has_ended "${verb}" "${id}" && cs_term_end "${id}" "${proj}"
++     cs_term_end "${id}" "${proj}"
+
+@@ a stopped session does not count as ended | test_term_ends_with_its_session test_below_terminals test_stop_below
+-     [[ -v "AG_STATE[$2]" ]] && ! cs_is_open "$2"
++     false
+
+@@ a session that is missing after a stop counts as ended | test_below_missing_session
+-     [[ -v "AG_STATE[$2]" ]] && ! cs_is_open "$2"
++     ! cs_is_open "$2"
+
+@@ a session at work that has no process yet counts as ended | test_term_stays_when_a_starting_session_is_kept
+-     [[ -v "AG_STATE[$2]" ]] && ! cs_is_open "$2"
++     [[ -v "AG_STATE[$2]" && -z "${AG_STATUS[$2]:-}${AG_PID[$2]:-}" ]]
+
+@@ a refused remove counts as ended | test_term_ends_with_its_session test_below_terminals test_below_refused
+-     [[ ! -v "AG_STATE[$2]" ]]
++     true
+
+@@ stop does not wait for the process to go | test_term_ends_after_a_slow_stop
+-   [[ "${verb}" == "stop" ]] && cs_wait_stopped "${id}"
++   :
+
+@@ a batch does not wait for the processes to go | test_term_ends_after_a_slow_stop
+-   [[ "${verb}" == "stop" ]] && cs_wait_stopped "${ids[@]}"
++   :
+
+@@ a sleeping session loses its terminal | test_term_survives_sleep
+-     if [[ -v "AG_STATE[${id}]" ]]; then
+-       unset "TERM_ABSENT[${id}]"
++     if [[ -n "${AG_STATUS[${id}]:-}" ]]; then
++       unset "TERM_ABSENT[${id}]"
+
+@@ another project's terminal goes on after its session was ended | test_term_end_other_project test_e2e_stop_ends_other_terminal
+-   TMUX_SERVER="${srv}" _tmux kill-pane -t "${tp}" 2>/dev/null || true
++   :
+
+@@ a state dir is taken for another project's by its name | test_term_end_other_project
+-   [[ "${path}" == "${proj}" && -n "${pid}" ]] || return 0
++   [[ -n "${pid}" ]] || return 0
+
+@@ pane IDs of an earlier server are used in this one | test_term_end_other_project
+-   [[ "$(TMUX_SERVER="${srv}" _tmux display-message -p -t "${picker}" '#{pane_pid}' 2>/dev/null)" == "${pid}" ]] || return 0
++   :
+
+@@ ending another project's session kills a pane of this view | test_term_end_other_project
+-   if [[ "${proj}" == "${PWD}" ]]; then
+-     cs_term_kill "${id}"
+-     return 0
+-   fi
++   cs_term_kill "${id}"
++   [[ "${proj}" != "${PWD}" ]] || return 0
 
 @@ a terminal is killed the first time its session is missing | test_term_killed_only_when_session_is_gone
 -     if ((TERM_ABSENT[${id}] >= 5)); then
@@ -1018,7 +1060,7 @@ load_breaks << 'BREAKS'
 -         cs_term_park_shown
 +         cs_set_displayed ""
 
-@@ the welcome screen keeps the terminal | test_term_leaves_with_its_session test_term_stop_keeps_remove_kills
+@@ the welcome screen keeps the terminal | test_term_leaves_with_its_session
 -   # Only now, with no client attached, does the terminal leave the window.
 -   cs_term_park_shown
 

@@ -181,7 +181,7 @@ Two values, kept apart:
 - **The displayed session goes away** on exactly two triggers: its client exits (the title
   becomes the welcome marker), or its `id` leaves the list. A `stopped` state alone is not a
   trigger. The picker then parks its terminal, clears `displayed` and focuses itself. When the
-  trigger is the picker's own remove, the terminal is killed instead of parked.
+  trigger is the picker's own stop or remove, the terminal is killed instead of parked.
 - Agent view is not an exit. Its marker and its own titles leave `displayed` and the terminal
   alone, whether the user got there with `←` or the picker opened it.
 - On a client exit the picker does not respawn the client pane. The wrapper has already replaced
@@ -444,7 +444,7 @@ terminal keys, rename project, detach, reload, config).
 | Show | `Enter`, `Space` | switch to the session; `Enter` also focuses it |
 | New session | `:c`, prefix `c` | in the cursor's project: `claude --bg` there, wait for its `id` to be listed, switch to it |
 | Agent view | `:v`, prefix `v` | in the cursor's project: run `claude agents` in the client pane; `/resume` brings back older conversations |
-| Stop | `:x`, prefix `x` | confirm, `claude stop <id>` on the cursor's session; its terminal is kept |
+| Stop | `:x`, prefix `x` | confirm, `claude stop <id>` on the cursor's session; its terminal is killed once it has stopped |
 | Remove | `:D`, prefix `D` | confirm, saying that work in progress is stopped; `claude rm <id>` on the cursor's session; on success its terminal is killed |
 | Stop this and below | `:X` | confirm, `claude stop <id>` on every open session from the cursor's row to the end of its project |
 | Delete this and below | `:S` | confirm, `claude rm <id>` on every closed session in the same range; open ones are left alone |
@@ -468,10 +468,12 @@ terminal keys, rename project, detach, reload, config).
   cursor row. The list is drawn again before the question, so the row asked about is the one
   highlighted.
 - **Another project's session, stopped or removed from here.** That project's picker is not
-  told. It finds out as it does when a session is ended from outside. It goes to the welcome
-  screen if it was showing the session. It kills the terminal once the session has been missing
-  from five polls (§ Terminals), and it polls only while a client is attached: the terminal
-  lives until that project is next opened.
+  told. It finds out as it does when a session is ended from outside, and goes to the welcome
+  screen if it was showing the session. The terminal is in that project's server and is killed
+  there at once, by its pane ID from that project's `term/<id>`. Its picker forgets the rest on
+  its next scan, as when a shell exits. Pane IDs start over in every server, so the state
+  directory is used only when its `project_path` is that project (two paths can have the same
+  directory name) and its `picker_pid` is what runs in its `picker_pane` in that server now.
 - **This and below.** `:X` and `:S` act on the cursor's row and the rows after it, up to the last
   session of that project, whatever the project. They are in the menu of a session row only: the
   first session of a project is the whole project. They have no prefix key.
@@ -494,15 +496,16 @@ terminal keys, rename project, detach, reload, config).
   - The top bar counts while it runs. The note after it is read from the list, not from the
     commands: `removed 2, skipped 1, kept 1: D says why`. A kept session is one `claude rm`
     refused; `D` on it shows Claude's reason.
-  - The question does not mention terminals. A deleted session's terminal is killed, as with
-    Remove. One whose session is only missing from the list is left to the sweep (§ Terminals).
+  - The question does not mention terminals, and neither does the one of Stop. The terminals of
+    the sessions that were ended are killed, as with Stop and Remove. One whose session is only
+    missing from the list is left to the sweep (§ Terminals).
 - **Shutdown closes every view.** With one list for every project the servers are plumbing, and
   which projects have one is not shown. Shutdown ends them all: every tmux server whose socket
   is named `csa-*` in tmux's socket directory, and every directory under the state root that
   holds `project_path`. Nothing else under the state root is removed. The picker's own server
   goes last, because the picker dies with it. Every terminal window attached to a view returns
-  to its shell. `--reset` still closes one project's view. Shutdown is the one command that
-  reaches another project's server.
+  to its shell. `--reset` still closes one project's view. Only Shutdown ends another
+  project's server. Stop and Remove reach it too, for one terminal.
 - **Command output is shown.** A command's message goes to the picker's footer, on success as
   well as on failure. A known failure is `kept <id>` with a reason from `claude rm`. The one
   message that is not shown is `Workspace not trusted` from `claude --bg` (below).
@@ -565,11 +568,17 @@ Further rules:
   shell in its worktree.
 - Only the displayed session's terminal is in the main window. Terminal keys act on `displayed`
   (§ Displayed and shown).
-- A terminal is killed after the picker's own `claude rm` succeeds, or when its `id` has been
-  missing from 5 consecutive successful polls. Stopping a session keeps its terminal. A failed
-  poll never kills anything: a terminal can hold a running process.
-- A session removed from another project's picker is the second case: its terminal is in its
-  own project's server, which the picker that removed it does not touch.
+- A terminal is killed after the picker's own `claude stop` or `claude rm` has ended its session,
+  from any project's picker, or when its `id` has been missing from 5 consecutive successful
+  polls. A failed poll never kills anything: a terminal can hold a running process.
+- A session was ended when the list says so: it is gone after a remove, and listed and closed
+  (§ Actions, This and below) after a stop. One that is missing after a stop proves nothing.
+  After a stop the list is read again for about two seconds at most, as the process may be listed
+  for a moment after the command returns (§ Verified). When Claude refused, the terminal stays.
+- A stopped session that is opened again comes without a terminal.
+- A session that Claude puts to sleep keeps its terminal: nobody asked for that, and it happens to
+  every session that was not looked at for an hour. So does one stopped outside the picker: it
+  looks the same in the list.
 - Closing the shell closes the terminal. On the next scan its state is forgotten, and the
   terminal key opens a new one. Nothing brings a dead terminal back on its own.
 - The welcome screen has no terminal. When it is shown, or a client exits, the terminal in the
@@ -832,10 +841,12 @@ Not verified:
   sessions.
 - **The idle reaper.** It acts after about an hour. Its effect on the transcript is inferred from
   `claude stop`.
+- **How long a process is listed after `claude stop` returned.** Perhaps not at all. The picker
+  allows for two seconds.
 - **`claude stop` on a session that is not done.** It should end up `stopped`: a session that
   never got a prompt was found in that state, with no reboot since it started. Stopping one at
-  work was not tried. `:X` does not depend on it: no process is what counts as stopped. If such
-  a session stayed `working`, `:S` would leave it alone.
+  work was not tried. If such a session stayed `working`, the picker would take it for open:
+  `:X` would say so, its terminal would stay, and `:S` would leave it alone.
 - **Older versions.** Only 2.1.325 was tested, so that is the preflight minimum.
 
 ## Open questions

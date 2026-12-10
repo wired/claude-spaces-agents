@@ -395,8 +395,10 @@ cs_preflight_claude() {
 # ── Portability ───────────────────────────────────
 if stat -c '%Y' / &>/dev/null; then
   _cs_stat() { stat -c '%Y %n' "$@"; }
+  _cs_stat_id() { stat -c '%Y:%i' "$1"; }
 else
   _cs_stat() { stat -f '%m %N' "$@"; }
+  _cs_stat_id() { stat -f '%m:%i' "$1"; }
 fi
 
 # ── State ─────────────────────────────────────────
@@ -689,15 +691,28 @@ cs_compute_display_names() {
 
 # ── Polling ───────────────────────────────────────
 # Refresh the session list: from Claude, or from the shared cache when another
-# picker refreshed it within the interval. $1=1 bypasses the cache. Returns 1
-# when Claude fails; the previous list then stays in place.
+# picker refreshed it within the interval. $1=1 bypasses the cache. $1=2 reads
+# nothing but the cache, whatever its age, and only when it was written since the
+# last such read: two writes can share an mtime, but never an inode as well.
+# Returns 1 when Claude fails, or when $1=2 finds nothing new; the previous list
+# then stays in place.
+CACHE_READ=""
 cs_agents_refresh() {
   local force="${1:-0}"
   local cache="${CS_STATE_ROOT}/agents.json"
   local now json="" from_cache=0
   printf -v now '%(%s)T' -1
-  LAST_POLL=${now}
-  if ((!force)) && [[ -f "${cache}" ]]; then
+  # $1=2 is no poll: the one on attaching must not wait an interval after it
+  ((force == 2)) || LAST_POLL=${now}
+  if ((force == 2)); then
+    local written
+    written=$(_cs_stat_id "${cache}" 2>/dev/null) || return 1
+    [[ "${written}" != "${CACHE_READ}" ]] || return 1
+    CACHE_READ="${written}"
+    { json=$(< "${cache}"); } 2>/dev/null
+    [[ -n "${json}" ]] || return 1
+    from_cache=1
+  elif ((!force)) && [[ -f "${cache}" ]]; then
     local cm
     cm=$(_cs_stat "${cache}" 2>/dev/null) || cm=""
     cm="${cm%% *}"
@@ -812,6 +827,7 @@ cs_activity_refresh() {
 
 # Read when each session was last shown, and sweep the files of sessions that
 # are gone. Called only after a successful poll: a failed one proves nothing.
+# $1=2: no sweep.
 cs_seen_refresh() {
   SEEN_AT=()
   [[ -d "${SEEN_DIR}" ]] || return 0
@@ -821,6 +837,7 @@ cs_seen_refresh() {
     [[ "${id}" =~ ${ID_RE} ]] || continue
     SEEN_AT["${id}"]="${m}"
   done < <(_cs_stat "${SEEN_DIR}"/* 2>/dev/null)
+  ((${1:-0} == 2)) && return 0
   for id in "${!SEEN_AT[@]}"; do
     if [[ -v "AG_STATE[${id}]" ]]; then
       unset "SEEN_ABSENT[${id}]"
@@ -836,10 +853,14 @@ cs_seen_refresh() {
 
 # Record that session $1 is being looked at. The redirect updates the file's
 # mtime without forking, and the file is never rewritten with content, so two
-# pickers cannot lose each other's update.
+# pickers cannot lose each other's update. Nobody is looking at a view with no
+# terminal attached, nor at what it still shows when a hop comes for something else.
+SEEN_HOLD=0
 cs_mark_seen() {
   local id="$1"
   [[ "${id}" =~ ${ID_RE} ]] || return 0
+  ((SESSION_ATTACHED > 0 && !SEEN_HOLD)) || return 0
+  [[ ! -f "${STATE_DIR}/pending_load" ]] || return 0
   { : > "${SEEN_DIR}/${id}"; } 2>/dev/null || return 0
   printf -v "SEEN_AT[${id}]" '%(%s)T' -1
   unset "UNSEEN_SET[${id}]"
@@ -862,17 +883,22 @@ cs_compute_unseen() {
   done
 }
 
-# Refresh the list and everything derived from it. $1=1 bypasses the cache.
+# Refresh the list and everything derived from it. $1 as in cs_agents_refresh.
+# A list read with nobody attached ($1=2) is drawn, and nothing is ended on it.
 cs_poll() {
   cs_agents_refresh "${1:-0}" || return 1
   cs_activity_refresh
-  cs_seen_refresh
-  cs_term_sweep
+  cs_seen_refresh "${1:-0}"
+  ((${1:-0} == 2)) || cs_term_sweep
 }
 
-# Poll when the interval is up, and only while someone is attached to look.
+# Poll when the interval is up, and only while someone is attached to look. With
+# nobody attached, follow what the other pickers poll, and never ask Claude.
 cs_poll_tick() {
-  ((SESSION_ATTACHED > 0)) || return 0
+  if ((SESSION_ATTACHED == 0)); then
+    cs_poll 2 || true
+    return 0
+  fi
   local now
   printf -v now '%(%s)T' -1
   ((now - LAST_POLL >= POLL_INTERVAL)) || return 0
@@ -1731,8 +1757,9 @@ cs_tick() {
     cs_mark_seen "${SHOWN}"
   fi
   cs_poll_tick
-  # The displayed session left the list (removed somewhere else).
-  if [[ -n "${DISPLAYED}" && -z "${POLL_ERROR}" ]] && ((POLLED)) && [[ ! -v "AG_STATE[${DISPLAYED}]" ]]; then
+  # The displayed session left the list (removed somewhere else). Acted on only
+  # with someone attached, like the sweeps.
+  if ((SESSION_ATTACHED > 0)) && [[ -n "${DISPLAYED}" && -z "${POLL_ERROR}" ]] && ((POLLED)) && [[ ! -v "AG_STATE[${DISPLAYED}]" ]]; then
     cs_show_welcome
     _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
   fi
@@ -2922,7 +2949,7 @@ cs_picker_loop() {
           D) MENU_ACTIVE=0; cs_confirm_end rm "Remove (stops work)? y/N"; DIRTY=1 ;;
           c) MENU_ACTIVE=0; cs_route_action new ;;
           v) MENU_ACTIVE=0; cs_route_action agents ;;
-          d) MENU_ACTIVE=0; _tmux detach-client ;;
+          d) MENU_ACTIVE=0; cs_detach ;;
           s) MENU_ACTIVE=0; cs_confirm_shutdown; DIRTY=1 ;;
           *) MENU_ACTIVE=0; DIRTY=1 ;;
         esac
@@ -3000,7 +3027,7 @@ cs_picker_loop() {
           /) cs_search_enter; DIRTY=1 ;;
           ':') cs_menu_enter ;;
           '?') cs_show_welcome; DIRTY=1 ;;
-          Q) _tmux detach-client ;;
+          Q) cs_detach ;;
           '~') cs_term_toggle; DIRTY=1 ;;
           '`') cs_term_smart; DIRTY=1 ;;
           $'\t') cs_term_smart side; DIRTY=1 ;;
@@ -3197,6 +3224,13 @@ cs_activate_selected() {
   esac
 }
 
+# Detach the terminal. What is on screen was looked at until now, and with nobody
+# attached no scan will mark it.
+cs_detach() {
+  [[ -n "${SHOWN}" ]] && cs_mark_seen "${SHOWN}"
+  _tmux detach-client 2>/dev/null || true
+}
+
 # Hop to another project's view. The launcher reads switch_target once this
 # client has detached: the project path, then what to do there, if anything:
 # the session to show, or `new` or `agents`.
@@ -3207,7 +3241,7 @@ cs_switch_to_project() {
   local target_path="$1" id="${2:-}"
   [[ -n "${target_path}" ]] || return 0
   printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"
-  _tmux detach-client 2>/dev/null || true
+  cs_detach
 }
 
 # New session or agent view ($1 = new | agents) in this project.
@@ -3252,6 +3286,8 @@ cs_consume_pending_load() {
   cs_read_state_into pending pending_load
   [[ -n "${pending}" ]] || return 0
   rm -f "${STATE_DIR}/pending_load"
+  # cs_mark_seen reads it, until this function returns
+  local SEEN_HOLD=1
   [[ "${pending}" =~ ${ID_RE} || "${pending}" =~ ${ACTION_RE} ]] || return 0
   cs_poll 1 || true
   cs_rescan

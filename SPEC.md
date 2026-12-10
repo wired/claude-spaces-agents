@@ -405,7 +405,11 @@ and `client-focus-out` hooks stay: they tell the picker whether the terminal win
   record counts. The mtime fallback never raises the flag.
 - "Last shown" is the mtime of an empty file, `seen/<id>`, in the data dir. The picker touches it
   on every scan in which the session is `shown` and the terminal window has focus, and once more
-  when the session stops being shown.
+  when the session stops being shown or the picker detaches the terminal.
+- With no client attached to the picker's server the file is never touched: a picker in the
+  background still has a `shown` session, and nobody is looking at it. A hop that asks for
+  something else does not touch it for the session that was shown before either. A hop to the
+  project row does, because that session is then on screen.
 - A session with no `seen` file has never been shown here. It has nothing to compare against and
   is not flagged, however it finished. Flagging those painted every finished session red on a
   first run, and the only way to clear one was to attach to it, which wakes a stopped session.
@@ -660,6 +664,13 @@ roughly 15% of a core per picker.
 - Polling runs only while a client is attached to the server (`#{session_attached}`). A detached
   picker makes no calls, and refreshes at once when a client attaches. Attention does not suffer:
   it is derived from the state and the transcript, not from watching.
+- A detached picker follows the cache: each time it is written, the picker reads it and draws its
+  list again. So a hop opens on the current list instead of the one from the last visit. It only
+  draws: terminals, `seen/` files and the displayed session are dealt with once a client is
+  attached. With no client attached to any picker nobody writes the cache, and the first one
+  attached to is out of date until its first scan.
+- Following costs each detached picker about 1% of a core with 27 sessions listed, 5 of them
+  working. It grows with the sessions that are working: each one's transcript is read again.
 - The result is cached in `<state-root>/agents.json`, shared by every picker. A picker reuses the
   cache when it is younger than the interval, so the cost does not grow with open projects.
 - Writes are a temp file plus `mv`. Two pickers refreshing at once both write a complete file and
@@ -702,6 +713,10 @@ roughly 15% of a core per picker.
 - **`--cwd` for scoping.** It is a prefix match.
 - **One list for every picker.** Nothing a picker has of its own may enter a sort key: not
   `$PWD`, not the cursor. If it does, the list changes at every hop again (§ Projects).
+- **Acting on a list with nobody attached.** Every picker in the background reads the same one,
+  so a single bad list would close something in all of them at once. They draw it and end nothing.
+  And that read is not a poll: if it counted as one, the first poll after attaching would wait
+  for the interval.
 - **Running a project's command from another project's picker.** New session and agent view
   belong to the project's own picker. Its state dir is wiped by the launcher when its server is
   not running, so nothing written there from outside survives a hop.

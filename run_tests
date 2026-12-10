@@ -91,6 +91,11 @@ write_fake_claude() {
 #!/usr/bin/env bash
 D="${FAKE_CLAUDE_DIR:?}"
 list="${D}/list.json"
+# a session that is done stays done; any other becomes stopped
+end_process() {
+  jq --arg id "$1" 'map(if .id == $id then del(.pid, .status)
+      | (if .state == "done" then . else .state = "stopped" end) else . end)' "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
+}
 case "${1:-}" in
   --version)
     echo "2.1.325 (Claude Code)"
@@ -100,6 +105,15 @@ case "${1:-}" in
       if [[ -f "${D}/fail" ]]; then
         echo "simulated failure" >&2
         exit 1
+      fi
+      if [[ -f "${D}/stopping" ]]; then
+        read -r left id < "${D}/stopping"
+        if ((left <= 0)); then
+          end_process "${id}"
+          rm -f "${D}/stopping"
+        else
+          echo "$((left - 1)) ${id}" > "${D}/stopping"
+        fi
       fi
       if [[ -f "${D}/pending.json" ]]; then
         left=$(cat "${D}/delay" 2>/dev/null || echo 0)
@@ -152,11 +166,23 @@ case "${1:-}" in
     ;;
   stop)
     echo "stop ${2:-}" >> "${D}/cmd.log"
-    jq --arg id "${2:-}" 'map(if .id == $id then del(.pid, .status) else . end)' "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
+    if [[ -f "${D}/keep.${2:-}" ]]; then
+      echo "could not stop ${2:-}"
+      exit 0
+    fi
+    if [[ -f "${D}/slow_stop" ]]; then
+      echo "3 ${2:-}" > "${D}/stopping"
+    else
+      end_process "${2:-}"
+    fi
     echo "stopped ${2:-}"
     ;;
   rm)
     echo "rm ${2:-}" >> "${D}/cmd.log"
+    if [[ -f "${D}/keep.${2:-}" ]]; then
+      echo "kept ${2:-}: its worktree has unpushed commits"
+      exit 0
+    fi
     jq --arg id "${2:-}" 'map(select(.id != $id))' "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
     echo "removed ${2:-}"
     ;;
@@ -200,6 +226,20 @@ fake_set() {
   local list="${FAKE_CLAUDE_DIR}/list.json"
   jq --arg id "$1" --arg state "$2" --arg status "$3" \
     'map(if .id == $id then .state = $state | .status = $status else . end)' \
+    "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
+}
+
+# fake_sleep <id> — Claude ends the process of a session that was idle for long
+fake_sleep() {
+  local list="${FAKE_CLAUDE_DIR}/list.json"
+  jq --arg id "$1" 'map(if .id == $id then del(.pid, .status) else . end)' \
+    "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
+}
+
+# fake_starting <id> — a process that has no status yet
+fake_starting() {
+  local list="${FAKE_CLAUDE_DIR}/list.json"
+  jq --arg id "$1" 'map(if .id == $id then .pid = 4242 | del(.status) else . end)' \
     "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
 }
 
@@ -721,7 +761,7 @@ cs_test_reset() {
   : > "${PROJECT_NAMES_FILE}"
 
   AG_IDS=()
-  AG_STATE=(); AG_STATUS=(); AG_SID=(); AG_CWD=(); AG_NAME=(); AG_STARTED=()
+  AG_STATE=(); AG_STATUS=(); AG_SID=(); AG_CWD=(); AG_NAME=(); AG_STARTED=(); AG_PID=()
   AG_TPATH=(); AG_TMTIME=(); AG_ACT=(); AG_ACT_SRC=()
   SEEN_AT=(); UNSEEN_SET=(); SEEN_ABSENT=(); TERM_ABSENT=()
   PROJECT_NAMES=()
@@ -745,6 +785,8 @@ cs_test_reset() {
   cs_entry_clear
   SELECTED=0
   SCROLL=0
+  MARKED=()
+  MARK_LAST=-1
 
   # every pane but the picker and the client: terminals, parked or not, and
   # anything a test left behind
@@ -1731,6 +1773,365 @@ test_shutdown_prompt() {
   pane_is_alive "${PICKER_PANE}" || { fail "answering no shut the server down"; return 1; }
 }
 
+# Two projects, in list order: this one with three open sessions (one at work)
+# and two closed ones, the other with one of each.
+below_fixture() {
+  local now
+  now=$(date +%s)
+  fake_add aaaaaaa1 done idle "one"
+  fake_add aaaaaaa2 working busy "two"
+  fake_add aaaaaaa3 blocked idle "three"
+  fake_add aaaaaaa4 done "" "four"
+  fake_add aaaaaaa5 stopped "" "five"
+  fake_add bbbbbbb1 done idle "theirs" "/work/other"
+  fake_add bbbbbbb2 done "" "theirs, closed" "/work/other"
+  fake_transcript aaaaaaa1 $((now - 3600))
+  fake_transcript aaaaaaa2 $((now - 7200))
+  fake_transcript aaaaaaa3 $((now - 10800))
+  fake_transcript aaaaaaa4 $((now - 14400))
+  fake_transcript aaaaaaa5 $((now - 18000))
+  fake_transcript bbbbbbb1 $((now - 21600))
+  fake_transcript bbbbbbb2 $((now - 25200))
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  assert_eq "setup: the list" "$(session_ids)" "aaaaaaa1 aaaaaaa2 aaaaaaa3 aaaaaaa4 aaaaaaa5 bbbbbbb1 bbbbbbb2"
+}
+
+# The commands Claude was given, on one line
+claude_cmds() {
+  paste -sd' ' "${FAKE_CLAUDE_DIR}/cmd.log" 2>/dev/null
+}
+
+# Stop this and below takes the open sessions from the cursor to the end of the
+# project, and asks first. The question counts them, and the ones at work.
+test_stop_below() {
+  below_fixture || return 1
+  select_row aaaaaaa2 || return 1
+  local out
+  out=$(cs_confirm_below stop <<< "n")
+  [[ "${out}" == *"Stop 2 (1 working)? y/N"* ]] || { fail "the question does not count what it stops"; return 1; }
+  assert_eq "commands without a yes" "$(claude_cmds)" "" || return 1
+
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "commands" "$(claude_cmds)" "stop aaaaaaa2 stop aaaaaaa3" || return 1
+  assert_eq "footer" "${FOOTER_MSG}" "stopped 2" || return 1
+  assert_eq "still listed" "$(session_ids)" "aaaaaaa1 aaaaaaa2 aaaaaaa3 aaaaaaa4 aaaaaaa5 bbbbbbb1 bbbbbbb2" || return 1
+
+  # none of them at work, and another project's session
+  select_row bbbbbbb1 || return 1
+  out=$(cs_confirm_below stop <<< "n")
+  [[ "${out}" == *"Stop 1? y/N"* ]] || { fail "the question for a session that is not at work"; return 1; }
+}
+
+# Delete this and below takes only the closed sessions, and stays inside the
+# project of the row the cursor is on, whichever that is.
+test_delete_below() {
+  below_fixture || return 1
+  select_row aaaaaaa1 || return 1
+  local out
+  out=$(cs_confirm_below rm <<< "n")
+  [[ "${out}" == *"Delete 2 stopped? y/N"* ]] || { fail "the question does not count what it deletes"; return 1; }
+  assert_eq "commands without a yes" "$(claude_cmds)" "" || return 1
+
+  cs_confirm_below rm <<< "y" > "${TEST_TMP}/out"
+  assert_eq "commands" "$(claude_cmds)" "rm aaaaaaa4 rm aaaaaaa5" || return 1
+  assert_eq "footer" "${FOOTER_MSG}" "removed 2" || return 1
+  grep -q "Deleting 2/2" "${TEST_TMP}/out" || { fail "the top bar does not count"; return 1; }
+  assert_eq "listed" "$(session_ids)" "aaaaaaa1 aaaaaaa2 aaaaaaa3 bbbbbbb1 bbbbbbb2" || return 1
+
+  # what a stop has closed can be deleted, and nothing above the cursor is
+  cs_confirm_below stop <<< "y" > /dev/null
+  : > "${FAKE_CLAUDE_DIR}/cmd.log"
+  select_row aaaaaaa2 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands after a stop" "$(claude_cmds)" "rm aaaaaaa2 rm aaaaaaa3" || return 1
+
+  : > "${FAKE_CLAUDE_DIR}/cmd.log"
+  select_row bbbbbbb1 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands in another project" "$(claude_cmds)" "rm bbbbbbb2" || return 1
+  assert_eq "listed at the end" "$(session_ids)" "aaaaaaa1 bbbbbbb1"
+}
+
+# `claude rm` stops work without asking. A session opened after the list was
+# drawn is left alone, and so is everything when the list cannot be read.
+test_delete_below_checks_again() {
+  below_fixture || return 1
+  select_row aaaaaaa4 || return 1
+  fake_set aaaaaaa4 done idle
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands" "$(claude_cmds)" "rm aaaaaaa5" || return 1
+  assert_eq "footer" "${FOOTER_MSG}" "removed 1, skipped 1" || return 1
+  assert_eq "listed" "$(session_ids)" "aaaaaaa1 aaaaaaa2 aaaaaaa3 aaaaaaa4 bbbbbbb1 bbbbbbb2" || return 1
+
+  : > "${FAKE_CLAUDE_DIR}/cmd.log"
+  select_row bbbbbbb2 || return 1
+  touch "${FAKE_CLAUDE_DIR}/fail"
+  cs_confirm_below rm <<< "y" > /dev/null
+  rm -f "${FAKE_CLAUDE_DIR}/fail"
+  assert_eq "commands with no list" "$(claude_cmds)" "" || return 1
+  assert_eq "the poll error" "${POLL_ERROR}" "simulated failure" || return 1
+
+  # its process is starting: a pid, and no status yet
+  fake_starting bbbbbbb2
+  select_row bbbbbbb2 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands for a session that is starting" "$(claude_cmds)" "" || return 1
+  assert_eq "footer for a session that is starting" "${FOOTER_MSG}" "removed 0, skipped 1" || return 1
+  # and it is not asked about once the picker knows
+  local out
+  out=$(cs_confirm_below rm <<< "y")
+  assert_eq "a question about a session that is starting" "${out}" "" || return 1
+}
+
+# A session that was opened from agent view while the question was up is shown:
+# it is left alone before its process is in the list.
+test_delete_below_opened_meanwhile() {
+  below_fixture || return 1
+  cs_open_agents || { fail "agent view failed"; return 1; }
+  select_row aaaaaaa4 || return 1
+  wait_for "${FAKE_CLAUDE_DIR}/attach.pid" || { fail "agent view never started"; return 1; }
+  sleep 0.2
+  _tmux select-pane -t "${CLIENT_PANE}" -T "four"
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands" "$(claude_cmds)" "rm aaaaaaa5" || return 1
+  assert_eq "shown" "${SHOWN}" "aaaaaaa4"
+}
+
+# A session that is missing from the list was not removed here. Nothing is run,
+# it does not count as removed, and its terminal is left to the sweep.
+test_below_missing_session() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  local tp
+  tp=$(term_pane_of aaaaaaa1)
+  cs_show_welcome
+  fake_sleep aaaaaaa1
+  cs_poll 1 || { fail "second poll failed"; return 1; }
+  cs_rescan
+  select_row aaaaaaa1 || return 1
+  fake_drop aaaaaaa1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands" "$(claude_cmds)" "" || return 1
+  assert_eq "footer" "${FOOTER_MSG}" "removed 0, skipped 1" || return 1
+  pane_is_alive "${tp}" || { fail "a delete killed the terminal of a session it did not remove"; return 1; }
+
+  # missing after a stop: that is no proof that it was stopped
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "third poll failed"; return 1; }
+  cs_rescan
+  select_row aaaaaaa1 || return 1
+  fake_drop aaaaaaa1
+  cs_confirm_below stop <<< "y" > /dev/null
+  pane_is_alive "${tp}" || { fail "a batch killed the terminal of a session that is missing"; return 1; }
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "fourth poll failed"; return 1; }
+  cs_rescan
+  select_row aaaaaaa1 || return 1
+  fake_drop aaaaaaa1
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  pane_is_alive "${tp}" || { fail "a stop killed the terminal of a session that is missing"; return 1; }
+}
+
+# A list longer than the pane: the rows the question is about are brought into
+# view, and the selected row stays in it.
+test_below_marks_in_view() {
+  local i now
+  now=$(date +%s)
+  for ((i = 1; i <= 30; i++)); do
+    fake_add "$(printf 'a%07d' "${i}")" done "" "$(printf 'row %02d' "${i}")"
+    fake_transcript "$(printf 'a%07d' "${i}")" $((now - 3600 - i * 60))
+  done
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  # 40 columns by 20 rows: 16 of them are the list. The cursor was moved down to
+  # row 21, which left it on the last line.
+  local out
+  select_row a0000021 || return 1
+  SCROLL=$((SELECTED - 15))
+  out=$(shopt -u checkwinsize; export COLUMNS=40 LINES=20; cs_confirm_below rm <<< "n")
+  [[ "${out}" == *"Delete 10 stopped? y/N"* ]] || { fail "setup: the question"; return 1; }
+  assert_eq "marked rows drawn" "$(grep -o '×' <<< "${out}" | wc -l | tr -d ' ')" "10" || return 1
+
+  # more than fit: from the selected row on
+  select_row a0000005 || return 1
+  SCROLL=0
+  out=$(shopt -u checkwinsize; export COLUMNS=40 LINES=20; cs_confirm_below rm <<< "n")
+  assert_eq "marked rows drawn, more than fit" "$(grep -o '×' <<< "${out}" | wc -l | tr -d ' ')" "16" || return 1
+  [[ "${out}" == *"row 05"*"row 20"* && "${out}" != *"row 21"* ]] || { fail "the rows in view are not the first ones"; return 1; }
+}
+
+# `claude rm` refuses a session with unsaved work. Its row stays, and the note
+# counts it, whatever the command's exit status. The same for a stop.
+test_below_refused() {
+  below_fixture || return 1
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa4"
+  select_row aaaaaaa4 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "footer" "${FOOTER_MSG}" "removed 1, kept 1: D says why" || return 1
+  assert_eq "listed" "$(session_ids)" "aaaaaaa1 aaaaaaa2 aaaaaaa3 aaaaaaa4 bbbbbbb1 bbbbbbb2" || return 1
+
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa2"
+  select_row aaaaaaa1 || return 1
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "footer of a stop" "${FOOTER_MSG}" "stopped 2, 1 still open: x says why"
+}
+
+# With nothing to take there is no question, only a note.
+test_below_nothing_to_do() {
+  fake_add aaaaaaa1 done idle "open"
+  fake_add bbbbbbb1 done "" "closed" "/work/other"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  local out
+  select_row aaaaaaa1 || return 1
+  out=$(cs_confirm_below rm <<< "y")
+  assert_eq "asked with nothing to delete" "${out}" "" || return 1
+  cs_confirm_below rm <<< "y"
+  assert_eq "note, nothing to delete" "${FOOTER_MSG}" "nothing stopped to delete here" || return 1
+  select_row bbbbbbb1 || return 1
+  cs_confirm_below stop <<< "y"
+  assert_eq "note, nothing to stop" "${FOOTER_MSG}" "nothing open to stop here" || return 1
+  assert_eq "commands" "$(claude_cmds)" ""
+}
+
+# What is shown is attached: with no process yet, one is starting. It is not
+# deleted. It can be stopped, and the view goes to welcome first.
+test_below_shown_session() {
+  below_fixture || return 1
+  cs_show_session aaaaaaa4 || { fail "show failed"; return 1; }
+  select_row aaaaaaa1 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "commands" "$(claude_cmds)" "rm aaaaaaa5" || return 1
+  assert_eq "shown after the delete" "${SHOWN}" "aaaaaaa4" || return 1
+
+  : > "${FAKE_CLAUDE_DIR}/cmd.log"
+  select_row aaaaaaa3 || return 1
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "commands of the stop" "$(claude_cmds)" "stop aaaaaaa3 stop aaaaaaa4" || return 1
+  assert_eq "displayed after the stop" "${DISPLAYED}" "" || return 1
+  assert_eq "client title after the stop" "$(client_title)" "${CS_T_WELCOME}"
+}
+
+# The question is asked over the list, not over the menu, with the rows it is
+# about marked. The marks are gone once it is answered.
+test_below_marks() {
+  below_fixture || return 1
+  select_row aaaaaaa3 || return 1
+  local out
+  out=$(cs_confirm_below rm <<< "n")
+  [[ "${out}" == *"×"*"four"*"×"*"five"*"theirs"*"Delete 2 stopped? y/N"* ]] \
+    || { fail "the list is not drawn with its marks before the question"; return 1; }
+  cs_confirm_below rm <<< "n" > /dev/null
+  assert_eq "marks left after a no" "${#MARKED[@]} ${MARK_LAST}" "0 -1" || return 1
+
+  # 1 top bar, 2 this project, 3-7 its sessions, 8 empty, 9 the other project, 10-11 its sessions
+  local -a row
+  MARKED=([aaaaaaa4]=1 [aaaaaaa5]=1)
+  screen_rows 40 20
+  [[ "${row[5]}" == "3 three "* ]] || { fail "a row that is not marked: '${row[5]}'"; return 1; }
+  [[ "${row[6]}" == "× four "* ]] || { fail "the first marked row: '${row[6]}'"; return 1; }
+  [[ "${row[7]}" == "× five (stopped) "* ]] || { fail "the second marked row: '${row[7]}'"; return 1; }
+  [[ "${row[11]}" == "7 theirs, closed "* ]] || { fail "the other project's closed row: '${row[11]}'"; return 1; }
+  local plain="${row[6]}"
+  # the row above is red when it needs input, and tmux does not repeat a colour
+  MARKED=([aaaaaaa4]=1)
+  fake_set aaaaaaa3 done idle
+  cs_poll 1
+  cs_rescan
+  screen_rows 40 20 colors
+  [[ "${row[6]}" == *"31m"*"× four"* ]] || { fail "a marked row is not red: $(printf '%q' "${row[6]}")"; return 1; }
+  [[ "${row[7]}" != *"31m"* ]] || { fail "a closed row that is not marked is red: $(printf '%q' "${row[7]}")"; return 1; }
+
+  # the same columns without numbers
+  SHOW_INDEX=0
+  screen_rows 40 20
+  assert_eq "show_index off, a marked row" "${row[6]}" "${plain}"
+}
+
+# A terminal dies only after its session was missing from five polls. A batch
+# reads the list once for every session, and must not use those up.
+test_below_spares_other_terminals() {
+  local i
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  local tp
+  tp=$(term_pane_of aaaaaaa1)
+  cs_show_welcome
+  for i in 2 3 4 5 6 7 8; do
+    fake_add "aaaaaaa${i}" done "" "closed ${i}"
+  done
+  cs_poll 1 || { fail "second poll failed"; return 1; }
+  cs_rescan
+  # missing from the list while the batch runs
+  fake_drop aaaaaaa1
+  select_row aaaaaaa1 || return 1
+  SELECTED=$((SELECTED + 1))
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "footer" "${FOOTER_MSG}" "removed 7" || return 1
+  pane_is_alive "${tp}" || { fail "the batch killed another session's terminal"; return 1; }
+}
+
+# A batch takes the terminals of the sessions it ended, by a stop or by a delete,
+# and no other.
+test_below_terminals() {
+  fake_add aaaaaaa1 done idle "alpha"
+  fake_add aaaaaaa2 done idle "beta"
+  fake_transcript aaaaaaa1 $(($(date +%s) - 3600))
+  fake_transcript aaaaaaa2 $(($(date +%s) - 7200))
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  show_with_terminal aaaaaaa2 bottom || { fail "second setup failed"; return 1; }
+  local tp1 tp2
+  tp1=$(term_pane_of aaaaaaa1)
+  tp2=$(term_pane_of aaaaaaa2)
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  select_row aaaaaaa1 || return 1
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "footer" "${FOOTER_MSG}" "stopped 1, 1 still open: x says why" || return 1
+  pane_is_alive "${tp1}" || { fail "the terminal of a session that was not stopped is gone"; return 1; }
+  if pane_is_alive "${tp2}"; then
+    fail "the terminal of a stopped session is still running"
+    return 1
+  fi
+
+  # asleep, it has its terminal until it is deleted
+  fake_sleep aaaaaaa1
+  cs_poll 1 || { fail "second poll failed"; return 1; }
+  cs_rescan
+  select_row aaaaaaa1 || return 1
+  cs_confirm_below rm <<< "y" > /dev/null
+  assert_eq "footer of a refused delete" "${FOOTER_MSG}" "removed 1, kept 1: D says why" || return 1
+  pane_is_alive "${tp1}" || { fail "the terminal of a session that was kept is gone"; return 1; }
+  rm -f "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_confirm_below rm <<< "y" > /dev/null
+  if pane_is_alive "${tp1}"; then
+    fail "the terminal of a deleted session is still running"
+    return 1
+  fi
+}
+
+# The menu has both on a session, of any project. A project row has neither: its
+# first session is that.
+test_menu_below() {
+  below_fixture || return 1
+  local id
+  for id in aaaaaaa1 bbbbbbb1; do
+    select_row "${id}" || return 1
+    cs_menu_init
+    [[ " ${MENU_KEYS[*]} " == *" X S "* ]] || { fail "the menu on ${id}: ${MENU_KEYS[*]}"; return 1; }
+    assert_eq "as many labels as keys" "${#MENU_LABELS[@]}" "${#MENU_KEYS[@]}" || return 1
+  done
+  select_row "$(own_row)" || return 1
+  cs_menu_init
+  [[ " ${MENU_KEYS[*]} " != *" X "* && " ${MENU_KEYS[*]} " != *" S "* ]] \
+    || { fail "the menu on a project row: ${MENU_KEYS[*]}"; return 1; }
+}
+
 # ── Tests: what the picker draws ─────────────────
 
 # The version is in the top bar. A note (a command's own line, or a failing
@@ -2630,33 +3031,182 @@ test_term_shell_exit_forgets() {
   assert_eq "panes after switching back" "$(_tmux list-panes -a | wc -l | tr -d ' ')" "2"
 }
 
-# Stopping a session keeps its terminal: the session can be opened again.
-# Removing it kills the terminal with it.
-test_term_stop_keeps_remove_kills() {
+# A session that is ended takes its terminal with it, stopped or removed. When
+# Claude did not end it, the terminal stays.
+test_term_ends_with_its_session() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  local tp n
+  tp=$(term_pane_of aaaaaaa1)
+  select_row aaaaaaa1 || return 1
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  pane_is_alive "${tp}" || { fail "a stop that failed killed the terminal"; return 1; }
+  assert_eq "still tracked" "$(term_pane_of aaaaaaa1)" "${tp}" || return 1
+  rm -f "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  if pane_is_alive "${tp}"; then
+    fail "stop left the terminal running"
+    return 1
+  fi
+  n=$(find "${STATE_DIR}/term" -type f | wc -l | tr -d ' ')
+  assert_eq "state files left by a stop" "${n}" "0" || return 1
+
+  # opened again, it comes without one
+  cs_show_session aaaaaaa1 || { fail "show failed"; return 1; }
+  assert_eq "panes once opened again" "$(_tmux list-panes -a | wc -l | tr -d ' ')" "2" || return 1
+
+  cs_term_smart bottom
+  tp=$(term_pane_of aaaaaaa1)
+  [[ -n "${tp}" ]] || { fail "no new terminal"; return 1; }
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_confirm_end rm "Remove (stops work)? y/N" <<< "y" > /dev/null
+  pane_is_alive "${tp}" || { fail "a refused remove killed the terminal"; return 1; }
+  rm -f "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_confirm_end rm "Remove (stops work)? y/N" <<< "y" > /dev/null
+  if pane_is_alive "${tp}"; then
+    fail "remove left the terminal running"
+    return 1
+  fi
+  n=$(find "${STATE_DIR}/term" -type f | wc -l | tr -d ' ')
+  assert_eq "state files left by a remove" "${n}" "0"
+}
+
+# A session at work can be listed without a process while it starts. When its stop
+# is refused, the list looks as it did before, and the terminal stays.
+test_term_stays_when_a_starting_session_is_kept() {
+  fake_add aaaaaaa1 working busy "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  local tp
+  tp=$(term_pane_of aaaaaaa1)
+  cs_show_welcome
+  fake_sleep aaaaaaa1
+  touch "${FAKE_CLAUDE_DIR}/keep.aaaaaaa1"
+  cs_poll 1 || { fail "second poll failed"; return 1; }
+  cs_rescan
+  select_row aaaaaaa1 || return 1
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "footer" "${FOOTER_MSG}" "stopped 0, 1 still open: x says why" || return 1
+  pane_is_alive "${tp}" || { fail "the batch killed the terminal"; return 1; }
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  pane_is_alive "${tp}" || { fail "the stop killed the terminal"; return 1; }
+}
+
+# The process can be listed for a moment after the stop returned.
+test_term_ends_after_a_slow_stop() {
   fake_add aaaaaaa1 done idle "alpha"
   cs_poll 1 || { fail "poll failed"; return 1; }
   cs_rescan
   show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
   local tp
   tp=$(term_pane_of aaaaaaa1)
+  touch "${FAKE_CLAUDE_DIR}/slow_stop"
   select_row aaaaaaa1 || return 1
   cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
-  pane_is_alive "${tp}" || { fail "stop killed the terminal"; return 1; }
-  assert_eq "still tracked after stop" "$(term_pane_of aaaaaaa1)" "${tp}" || return 1
-  if in_main "${tp}"; then
-    fail "the terminal stayed beside the welcome screen"
-    return 1
-  fi
-  [[ -f "${STATE_DIR}/term/aaaaaaa1.shown" ]] || { fail "stop forgot that the terminal was open"; return 1; }
-
-  cs_confirm_end rm "Remove (stops work)? y/N" <<< "y" > /dev/null
   if pane_is_alive "${tp}"; then
-    fail "remove left the terminal running"
+    fail "a slow stop left the terminal running"
     return 1
   fi
-  local n
-  n=$(find "${STATE_DIR}/term" -type f | wc -l | tr -d ' ')
-  assert_eq "state files left" "${n}" "0"
+
+  fake_set aaaaaaa1 done idle
+  cs_poll 1 || { fail "second poll failed"; return 1; }
+  cs_rescan
+  show_with_terminal aaaaaaa1 bottom || { fail "second setup failed"; return 1; }
+  tp=$(term_pane_of aaaaaaa1)
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "footer" "${FOOTER_MSG}" "stopped 1" || return 1
+  if pane_is_alive "${tp}"; then
+    fail "a slow stop in a batch left the terminal running"
+    return 1
+  fi
+}
+
+# Claude ends the process of a session nobody looked at for an hour. That is not
+# a stop: what runs in its terminal goes on.
+test_term_survives_sleep() {
+  fake_add aaaaaaa1 done idle "alpha"
+  fake_add aaaaaaa2 done idle "beta"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  show_with_terminal aaaaaaa1 bottom || { fail "setup failed"; return 1; }
+  local tp i
+  tp=$(term_pane_of aaaaaaa1)
+  cs_show_session aaaaaaa2 || { fail "switch failed"; return 1; }
+  fake_sleep aaaaaaa1
+  for i in 1 2 3 4 5 6; do
+    cs_poll 1 || { fail "poll ${i} failed"; return 1; }
+  done
+  pane_is_alive "${tp}" || { fail "the terminal of a sleeping session was killed"; return 1; }
+}
+
+# Another project's terminal is in that project's server. It goes at once when
+# its session is ended from here, and nothing else there does.
+test_term_end_other_project() {
+  local srv dir rc=0
+  srv=$(cs_server_name /work/other)
+  dir="${CS_STATE_ROOT}/$(cs_sanitize_path /work/other)"
+  mkdir -p "${dir}/term"
+  other_project_checks "${srv}" "${dir}" || rc=1
+  tmux -L "${srv}" kill-server 2>/dev/null
+  rm -rf "${dir}"
+  return "${rc}"
+}
+
+other_project_checks() {
+  local srv="$1" dir="$2" picker t1 t2 t3 id own
+  for id in 1 2 3; do
+    fake_add "bbbbbbb${id}" done idle "theirs ${id}" "/work/other"
+    fake_transcript "bbbbbbb${id}" $(($(date +%s) - id * 3600))
+  done
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  picker=$(tmux -L "${srv}" -f /dev/null new-session -d -x 100 -y 50 -P -F '#{pane_id}' "sleep 99999")
+  t1=$(tmux -L "${srv}" new-window -d -P -F '#{pane_id}' "sleep 99999")
+  t2=$(tmux -L "${srv}" new-window -d -P -F '#{pane_id}' "sleep 99999")
+  t3=$(tmux -L "${srv}" new-window -d -P -F '#{pane_id}' "sleep 99999")
+  echo "${t1}" > "${dir}/term/bbbbbbb1"
+  echo "${t2}" > "${dir}/term/bbbbbbb2"
+  echo "${t3}" > "${dir}/term/bbbbbbb3"
+
+  echo "${picker}" > "${dir}/picker_pane"
+  tmux -L "${srv}" display-message -p -t "${picker}" '#{pane_pid}' > "${dir}/picker_pid"
+
+  # the state of a project whose path only looks the same once sanitized
+  echo "/work-other" > "${dir}/project_path"
+  select_row bbbbbbb1 || return 1
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  assert_eq "panes, with another project's state" "$(panes_of "${srv}")" "${picker} ${t1} ${t2} ${t3}" || return 1
+  echo "/work/other" > "${dir}/project_path"
+
+  # state that an earlier server left: its pane IDs mean nothing in this one
+  mv "${dir}/picker_pid" "${dir}/pid"
+  echo 1 > "${dir}/picker_pid"
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  assert_eq "panes, with another server's state" "$(panes_of "${srv}")" "${picker} ${t1} ${t2} ${t3}" || return 1
+  mv "${dir}/pid" "${dir}/picker_pid"
+
+  # a pane of this view, recorded under the other project's session
+  own=$(_tmux new-window -d -P -F '#{pane_id}' "sleep 99999")
+  echo "${own}" > "${STATE_DIR}/term/bbbbbbb1"
+  cs_confirm_end stop "Stop? y/N" <<< "y" > /dev/null
+  pane_is_alive "${own}" || { fail "a pane of this view was killed for another project's session"; return 1; }
+  _tmux kill-pane -t "${own}"
+  rm -f "${STATE_DIR}/term/bbbbbbb1"
+  assert_eq "panes after a stop" "$(panes_of "${srv}")" "${picker} ${t2} ${t3}" || return 1
+  select_row bbbbbbb2 || return 1
+  cs_confirm_end rm "Remove (stops work)? y/N" <<< "y" > /dev/null
+  assert_eq "panes after a remove" "$(panes_of "${srv}")" "${picker} ${t3}" || return 1
+  select_row bbbbbbb3 || return 1
+  cs_confirm_below stop <<< "y" > /dev/null
+  assert_eq "panes after a batch" "$(panes_of "${srv}")" "${picker}"
+}
+
+# The panes of tmux server $1, on one line
+panes_of() {
+  tmux -L "$1" list-panes -a -F '#{pane_id}' 2>/dev/null | paste -sd' '
 }
 
 # A terminal can hold a running process. Its session has to be missing from five
@@ -3546,6 +4096,90 @@ test_e2e_new_in_other_project() {
   [[ ! -f "$(e2e_state a)/switch_target" ]] || { fail "switch_target was not consumed"; return 1; }
 }
 
+# The menu's X and S, typed into the real picker.
+test_e2e_below() {
+  local pa i
+  pa=$(e2e_project a)
+  fake_add aaaaaaa1 done idle "First" "${pa}"
+  fake_add aaaaaaa2 done idle "Second" "${pa}"
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "Second" && break
+    sleep 0.1
+  done
+  # the cursor starts on the first session
+  e2e_keys a : X
+  e2e_picker_text a | grep -q "Stop 2? y/N" || { fail "X does not ask: $(e2e_picker_text a | head -5)"; return 1; }
+  assert_eq "rows marked on screen" "$(e2e_picker_text a | grep -c '^× ')" "2" || return 1
+  e2e_keys a n
+  assert_eq "commands after a no" "$(claude_cmds)" "" || return 1
+  assert_eq "rows marked after a no" "$(e2e_picker_text a | grep -c '^× ')" "0" || return 1
+  e2e_keys a : X y
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "stopped 2" && break
+    sleep 0.1
+  done
+  assert_eq "stopped" "$(grep -c '^stop ' "${FAKE_CLAUDE_DIR}/cmd.log")" "2" || return 1
+  e2e_picker_text a | grep -q "stopped 2" || { fail "no note after the stop"; return 1; }
+  e2e_keys a : S
+  e2e_picker_text a | grep -q "Delete 2 stopped? y/N" || { fail "S does not ask: $(e2e_picker_text a | head -5)"; return 1; }
+  e2e_keys a y
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "removed 2" && break
+    sleep 0.1
+  done
+  e2e_picker_text a | grep -q "removed 2" || { fail "no note after the delete: $(e2e_picker_text a)"; return 1; }
+  assert_eq "left in the list" "$(jq length "${FAKE_CLAUDE_DIR}/list.json")" "0"
+}
+
+# Two real views: a session of the other project is stopped from here. Its
+# terminal goes there, and the other picker forgets it and goes on.
+test_e2e_stop_ends_other_terminal() {
+  local i sta stb tp
+  fake_add aaaaaaa1 done idle "Here" "$(e2e_project a)"
+  fake_add bbbbbbb1 done idle "Over there" "$(e2e_project b)"
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "Over there" && break
+    sleep 0.1
+  done
+  sta=$(e2e_state a)
+  stb=$(e2e_state b)
+  # the cursor starts on the first session; then the other project's row, its session
+  e2e_keys a j j Enter
+  e2e_wait_up b || { fail "the other project's view never came up: $(e2e_outer_text | tail -3)"; return 1; }
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(cat "${stb}/displayed" 2>/dev/null)" == "bbbbbbb1" ]] && break
+    sleep 0.1
+  done
+  e2e_keys b '`'
+  wait_for "${stb}/term/bbbbbbb1" || { fail "no terminal in the other view"; return 1; }
+  tp=$(cat "${stb}/term/bbbbbbb1")
+  e2e_keys b k k Enter
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(cat "${sta}/displayed" 2>/dev/null)" == "aaaaaaa1" ]] && break
+    sleep 0.1
+  done
+  assert_eq "back in the first view" "$(cat "${sta}/displayed" 2>/dev/null)" "aaaaaaa1" || return 1
+  panes_of "$(e2e_inner b)" | grep -qw -- "${tp}" || { fail "the terminal did not survive the hop back"; return 1; }
+
+  tmux -L "$(e2e_inner a)" select-pane -t "$(cat "${sta}/picker_pane")"
+  e2e_keys a j j : x y
+  for ((i = 0; i < 60; i++)); do
+    [[ -f "${stb}/term/bbbbbbb1" ]] || break
+    sleep 0.1
+  done
+  assert_eq "stopped" "$(claude_cmds)" "stop bbbbbbb1" || return 1
+  if panes_of "$(e2e_inner b)" | grep -qw -- "${tp}"; then
+    fail "the terminal in the other view is still running"
+    return 1
+  fi
+  [[ ! -f "${stb}/term/bbbbbbb1" ]] || { fail "the other picker still has the terminal"; return 1; }
+  panes_of "$(e2e_inner b)" | grep -qw -- "$(cat "${stb}/picker_pane")" || { fail "the other picker is gone"; return 1; }
+}
+
 # Shutdown closes every view, not only the one it is asked in: the other
 # project's server and its state go too. Nothing else under the state root is
 # touched, and Claude is not asked to stop anything.
@@ -3652,6 +4286,19 @@ main() {
   run_test "prefix stop targets shown"      test_prefix_stop_targets_shown
   run_test "stop, remove in another project" test_stop_remove_other_project
   run_test "shutdown prompt"                test_shutdown_prompt
+  run_test "stop below"                     test_stop_below
+  run_test "delete below"                   test_delete_below
+  run_test "delete below checks again"      test_delete_below_checks_again
+  run_test "delete below, opened meanwhile" test_delete_below_opened_meanwhile
+  run_test "below, refused"                 test_below_refused
+  run_test "below, missing session"         test_below_missing_session
+  run_test "below brings marks into view"   test_below_marks_in_view
+  run_test "below, nothing to do"           test_below_nothing_to_do
+  run_test "below, shown session"           test_below_shown_session
+  run_test "below marks its rows"           test_below_marks
+  run_test "below spares other terminals"   test_below_spares_other_terminals
+  run_test "below and terminals"            test_below_terminals
+  run_test "menu has X and S"               test_menu_below
 
   run_test "footer note"                    test_footer_note
   run_test "no sessions view"               test_no_sessions_view
@@ -3682,7 +4329,11 @@ main() {
   run_test "term hide and show"             test_term_hide_and_show
   run_test "term orientation change"        test_term_orientation_change
   run_test "term shell exit forgets"        test_term_shell_exit_forgets
-  run_test "term stop keeps, remove kills"  test_term_stop_keeps_remove_kills
+  run_test "term ends with its session"     test_term_ends_with_its_session
+  run_test "term stays, stop refused"       test_term_stays_when_a_starting_session_is_kept
+  run_test "term ends after a slow stop"    test_term_ends_after_a_slow_stop
+  run_test "term survives sleep"            test_term_survives_sleep
+  run_test "term end, other project"        test_term_end_other_project
   run_test "term killed only when gone"     test_term_killed_only_when_session_is_gone
   run_test "follow brings terminal"         test_follow_brings_terminal
   run_test "term leaves with its session"   test_term_leaves_with_its_session
@@ -3725,6 +4376,8 @@ main() {
   run_test "hop to another project"         test_e2e_hop
   run_test "picker in the background"       test_e2e_background_picker
   run_test "new session in another project" test_e2e_new_in_other_project
+  run_test "menu X and S, typed"            test_e2e_below
+  run_test "stop ends the other terminal"   test_e2e_stop_ends_other_terminal
   run_test "shutdown closes every view"     test_e2e_shutdown_closes_every_view
 
   echo ""

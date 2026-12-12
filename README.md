@@ -42,6 +42,8 @@ What it does to your sessions:
 - Stop and Remove run `claude stop` and `claude rm`, after asking.
 - A session you started from the picker and never typed into is removed when you move on to
   another one.
+- Remote control (`:r`) runs `claude remote-control --no-create-session-in-dir` in the project,
+  which makes the project reachable from claude.ai and the Claude app until you quit it.
 
 ## Install
 
@@ -64,9 +66,10 @@ claude-spaces-agents --help
 
 Run it from a project directory. Each project gets its own tmux server, and the list is the
 same in every one of them: each project that has background sessions, with its sessions under
-it. Projects with a session active in the last few minutes come first, by name; the rest
-follow, the most recently active first. The project you are in is the row in bold. Selecting
-another project, or one of its sessions, switches to that project's view.
+it, and each project whose remote control runs. Projects with a session active in the last few
+minutes come first, by name; the rest follow, the most recently active first. The project you
+are in is the row in bold. Selecting another project, or one of its sessions, switches to that
+project's view.
 
 ## Keys
 
@@ -81,15 +84,33 @@ another project, or one of its sessions, switches to that project's view.
 | `:X` | stop every open session from the cursor down, in its project; their terminals end too |
 | `:S` | delete every stopped session from the cursor down, in its project; open ones stay |
 | prefix `v`, or `:v` | agent view of the project under the cursor, where `/resume` brings back older conversations |
+| prefix `r`, or `:r` | the project's remote control: start it, or show it when it runs |
 | prefix `` ` `` | the session's terminal: open it, then switch focus |
 | prefix `Tab`, `q`, `t` | terminal to the side, to the bottom, on and off |
 | prefix `s`, or `:s` | close every project's view; sessions keep running, terminals do not |
 
 In the picker these act on the row under the cursor, whatever its project. Stop and remove do
-it from where you are. New session and agent view switch to that project first. Pressed from
-the Claude pane, stop and remove act on the session you are looking at, and new session and
-agent view on the project you are in. In a session, the left arrow on an empty prompt opens
+it from where you are. New session, agent view and remote control switch to that project
+first. Pressed from the Claude pane, stop and remove act on the session you are looking at,
+and the others on the project you are in. In a session, the left arrow on an empty prompt opens
 agent view; the picker follows what you open there.
+
+## Remote control
+
+`:r` starts the project's `claude remote-control` and shows it where the sessions are shown,
+focused, so you can use its keys. It runs in a tmux server of its own, so it keeps running
+while you look at sessions, and when you close or restart the view, Shutdown included. The
+project's row then reads `name ⇄` in every project's list, and `Enter` on that row shows it
+again. `:r` while it runs only shows it.
+
+Whenever it ends (Ctrl+C, a crash, an expired session, a network outage it gave up on), it
+starts again by itself, after 10 s, its last lines left on screen with a countdown. The wait
+doubles, up to 5 minutes, while it keeps ending within a minute. Meanwhile its project's `⇄` is
+in the bell colour, `Enter` on the row shows it, and `:r` starts it at once.
+
+So it takes two Ctrl+C to stop it, quick or with the countdown between. Nothing starts it again
+then until you press `:r`. It runs with `--no-create-session-in-dir`, so its sessions are
+archived whenever Ctrl+C ends it, the first one too; claude.ai/code can unarchive them.
 
 ## Configuration
 

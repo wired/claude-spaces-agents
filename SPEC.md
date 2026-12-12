@@ -45,6 +45,7 @@ not a stable interface" and recommend `claude agents --json`.
 | `claude stop <id>` | Stop; the row and conversation are kept. An idle session stays `done`, without a process |
 | `claude rm <id>` | Remove the row and its worktree, when safe. Stops a working session at once, without asking |
 | `claude agents` | Agent view, for `/resume` |
+| `claude remote-control --no-create-session-in-dir` | A project's remote control (§ Remote control) |
 
 Fields of each `--json` entry:
 
@@ -135,11 +136,13 @@ welcome screen. It runs one of:
 | Welcome | help screen, then `sleep` | the welcome marker |
 | Session | `claude attach <id>` | the switching marker; the session's `name` once it is opened from agent view; `✳` and the name when the session was attached in the middle of a tool call |
 | Agent view | `claude agents` | the agent-view marker, then `claude agents` or `N awaiting input · claude agents` |
+| Remote control | `tmux attach` to the project's remote-control server | the remote-control marker, for as long as it is shown |
 
 **Every respawn of the client pane goes through one helper, which sets a marker title in the same
-chain.** That covers switches, the welcome screen and agent view. There are three markers: the
-switching marker before a session, the welcome marker before the welcome screen, and the
-agent-view marker before agent view (§ Following the client).
+chain.** That covers switches, the welcome screen, agent view and remote control. There are four
+markers: the switching marker before a session, the welcome marker before the welcome screen,
+the agent-view marker before agent view, and the remote-control marker before remote control
+(§ Following the client).
 
 Every command is run from the project root and wrapped so the pane never dies:
 
@@ -282,6 +285,7 @@ client pane and sets `shown`:
 | the welcome marker | nothing: the welcome screen, or a client that exited |
 | the agent-view marker | nothing: agent view is starting |
 | `claude agents`, or ends with ` · claude agents` | nothing: agent view |
+| the remote-control marker | nothing: this project's remote control. Its own title stays in its server |
 | equals the `name` of exactly one listed session | that session |
 | `✳`, `◐` or `◑` and a space, then the `name` of exactly one listed session | that session |
 | anything else, or several matches | unchanged |
@@ -330,7 +334,8 @@ would list each other's sessions.
 ### Projects
 
 The list is the same in every project's picker. It holds every project that has listed
-sessions, and the picker's own project even when it has none. Each is a project row, then its
+sessions, every project whose remote control runs (§ Remote control), and the picker's own
+project even when it has neither. Each is a project row, then its
 sessions, with an empty row between two projects. The picker's own project has no place of its
 own, and no line sets the others apart.
 
@@ -345,6 +350,9 @@ terminal window and hops between projects, that order changed at every hop.
 - **The picker's own project** is the row in bold. It is the project a prefix key pressed from
   another pane acts on (§ Actions). While it has no session it is listed as recent, which is
   where its first session will put it. So the list is never empty.
+- **A project with nothing but a remote control** is not recent, and has no activity: it comes
+  after every other project. That holds in its own picker too, where the rule above would make
+  it recent, because it is listed in every picker and must sort the same in each.
 - **Names** are disambiguated as in claude-spaces, and a custom project name wins.
 - **Nothing a picker has of its own decides the order**: not `$PWD`, not the cursor. The rows
   come from Claude's list, the transcripts and the shared `seen/` files. `shown` is the one
@@ -425,7 +433,8 @@ and `client-focus-out` hooks stay: they tell the picker whether the terminal win
 
 Selecting another project's row or one of its sessions hops to that project's server. The picker
 writes `switch_target` with the project path and what to do there, then detaches. What to do is
-a session's `id`, or `new` or `agents` for a command (§ Actions), or nothing for a project row.
+a session's `id`, or `new`, `agents` or `rc` for a command (§ Actions). For a project row it
+is `rc-show` when that project's remote control is listed as running, and nothing otherwise.
 
 The view that is left keeps running, and its cursor goes back to the session it shows. With
 nothing shown it goes to its own project's first session, or to that project's row when it has
@@ -436,7 +445,8 @@ The launcher changes directory, initializes the target's state, and only then wr
 server that is not running. The target's picker reads it at startup or on its next scan. A
 picker that does not know a value drops it: `new` is not an `id`.
 
-Enter on the picker's own project row does nothing. There is nowhere to hop.
+Enter on the picker's own project row hops nowhere. It shows the project's remote control when
+one runs, and does nothing otherwise.
 
 ## Actions
 
@@ -448,6 +458,7 @@ terminal keys, rename project, detach, reload, config).
 | Show | `Enter`, `Space` | switch to the session; `Enter` also focuses it |
 | New session | `:c`, prefix `c` | in the cursor's project: `claude --bg` there, wait for its `id` to be listed, switch to it |
 | Agent view | `:v`, prefix `v` | in the cursor's project: run `claude agents` in the client pane; `/resume` brings back older conversations |
+| Remote control | `:r`, prefix `r` | in the cursor's project: start its remote control when none runs, and show it in the client pane, focused (§ Remote control) |
 | Stop | `:x`, prefix `x` | confirm, `claude stop <id>` on the cursor's session; its terminal is killed once it has stopped |
 | Remove | `:D`, prefix `D` | confirm, saying that work in progress is stopped; `claude rm <id>` on the cursor's session; on success its terminal is killed |
 | Stop this and below | `:X` | confirm, `claude stop <id>` on every open session from the cursor's row to the end of its project |
@@ -456,19 +467,20 @@ terminal keys, rename project, detach, reload, config).
 
 - **Prefix `a` is not taken.** As in claude-spaces it types a literal grave, for users whose
   tmux prefix is the grave.
-- **From the picker, the cursor decides.** New session, agent view, rename project, stop and
-  remove act on the row under the cursor, whatever its project. A command opened from the menu
-  counts as from the picker.
+- **From the picker, the cursor decides.** New session, agent view, remote control, rename
+  project, stop and remove act on the row under the cursor, whatever its project. A command
+  opened from the menu counts as from the picker.
   - Stop and remove need nothing from the project: Claude takes the `id`. They run from where
     the user is, and the view does not change. A project row has nothing to stop.
-  - New session and agent view need the project's own picker: its directory, its client pane
-    for the trust dialog, its `new_session`. On a row of another project the picker hops there
-    and leaves the command in `switch_target` (§ Other projects). That project's picker runs it.
+  - New session, agent view and remote control need the project's own picker: its directory,
+    its client pane for the trust dialog, its `new_session`. On a row of another project the
+    picker hops there and leaves the command in `switch_target` (§ Other projects). That
+    project's picker runs it.
   - Detach and the terminal keys belong to the attached view. They have no row to act on.
 - **A prefix key from another pane means what is being looked at.** Pressed with the prefix
   while the picker is not focused, stop and remove act on `shown`, not on the row the cursor was
-  left on. `shown` can be another project's session, opened from agent view. New session and
-  agent view act on the picker's own project. With nothing shown, stop and remove act on the
+  left on. `shown` can be another project's session, opened from agent view. New session,
+  agent view and remote control act on the picker's own project. With nothing shown, stop and remove act on the
   cursor row. The list is drawn again before the question, so the row asked about is the one
   highlighted.
 - **Another project's session, stopped or removed from here.** That project's picker is not
@@ -509,7 +521,8 @@ terminal keys, rename project, detach, reload, config).
   holds `project_path`. Nothing else under the state root is removed. The picker's own server
   goes last, because the picker dies with it. Every terminal window attached to a view returns
   to its shell. `--reset` still closes one project's view. Only Shutdown ends another
-  project's server. Stop and Remove reach it too, for one terminal.
+  project's server. Stop and Remove reach it too, for one terminal. A remote control's server
+  (`csr-*`) is not a view, and Shutdown leaves it running (§ Remote control).
 - **Command output is shown.** A command's message goes to the picker's footer, on success as
   well as on failure. A known failure is `kept <id>` with a reason from `claude rm`. The one
   message that is not shown is `Workspace not trusted` from `claude --bg` (below).
@@ -552,6 +565,82 @@ terminal keys, rename project, detach, reload, config).
 - **Removed**: rename session (use `/rename` in the session; the name comes from Claude), fork
   (fork from inside the session; the fork shows up in the list like any other), hide, hide
   older, show hidden.
+
+## Remote control
+
+A project can have one `claude remote-control`, which makes it reachable from claude.ai and the
+Claude app. The picker starts it and shows it. Whenever it ends, it starts again by itself
+after a wait. It takes two Ctrl+C to stop it, quick or with the wait between.
+
+- **Its own tmux server.** It runs in a tmux server named after the project as the view's is,
+  with the prefix `csr`: `csr-<tail>-<checksum>`, one tmux session `rc`. So it outlives the view:
+  detach, reload, a hop, `--reset`, and Shutdown, which ends only `csa-*` servers. The next view
+  of the project finds it by name. A reboot ends it.
+- **Started** with `-f /dev/null` (no user tmux.conf), `prefix` and `prefix2` off, no status
+  bar, `escape-time 0`, the binding that counts Ctrl+C (below), from the project root, and the
+  server option `@csa_rc_path` set to the project path. It runs `claude remote-control --no-create-session-in-dir`: no session of its
+  own at start; claude.ai and the app start them. It runs it in a loop (below), given to tmux
+  as several arguments (`bash -c …`), so it runs without the user's shell, whatever that is.
+- **Without the picker's variables.** The picker runs with `CS_PICKER=1` and `CS_STATE_DIR`,
+  and a tmux server takes the environment of the process that starts it. A remote session that
+  ran this script with them would act as this project's picker. They are unset for the start,
+  and so are `TMUX` and `TMUX_PANE`.
+- **Shown** by respawning the client pane, with the remote-control marker, to
+  `env -u TMUX tmux -L csr-… attach -t rc`. Every key reaches it: its server has no prefix, and
+  the view's prefix is taken first by the view. `displayed` and `shown` go empty, and the
+  displayed session's terminal is parked, as on the welcome screen. Only the remote control
+  redraws. The picker keeps `RC_SHOWN` from the client pane's title: the remote control's own
+  title stays in its server.
+- **One per project.** `:r` starts it when it does not run, then shows it, focused, also in a
+  view that a hop has just started; while it runs `:r` only shows it, and while it is shown only
+  focuses it. Claude does not stop a second one in the same directory (§ Verified), so this is
+  the picker's check, made on the server.
+- **Every end starts it again.** Ctrl+C in it, a crash, `Remote Control session expired.`,
+  `Server unreachable for … minutes, giving up.`, `the server refused to reconnect this
+  computer`, a failure at start such as no login, a kill. The loop does not tell them apart:
+  it leaves claude's last lines on screen, then
+  `remote control ended (status N). Ctrl+C leaves it stopped.`, then a short line redrawn each
+  second, `starting again in 10 s` (a long one would wrap in a narrow pane and leave a copy at
+  every redraw), and then runs it again. Claude archives its sessions whenever Ctrl+C ends it
+  (`--no-create-session-in-dir`), the first Ctrl+C too, which it is started again after;
+  claude.ai/code unarchives them.
+- **Two Ctrl+C stop it.** claude reads its keys raw: Ctrl+C reaches it as a key, never as a
+  signal to the loop's shell, and while it shuts down it can take a second one too, or leave it
+  queued for the next run. So its tmux server counts them: a root binding,
+  `bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' \; send-keys C-c`, counts and passes
+  the key on, and the loop sets the count to 0 before each run. A run that ends with two counted
+  stops the loop. After a run, the loop resets the terminal (`stty sane`): one that died raw
+  would leave Ctrl+C a plain key. A Ctrl+C in the wait then reaches the loop's shell as SIGINT,
+  and its trap ends the loop; the trap is there because a `tmux` command the loop runs at that
+  moment would take the signal and exit 0. The trap is cleared before the next run, so one
+  Ctrl+C never stops it. When the loop ends, its tmux server ends with its only pane, the
+  nested client exits 0, and the client pane's wrapper goes to the welcome screen. The picker
+  then takes the focus, as after a session's client exits. Nothing starts it again but `:r`.
+- **The wait** is 10 s, and doubles, up to 5 min, while each run ends within a minute of
+  starting. After a run that lasted longer it is 10 s again. A lost login would otherwise start
+  claude every 10 s for as long as nobody looks. `CS_RC_WAIT`, in the environment the server
+  starts with, sets the 10 s, and the minute is six of it: the tests make it 1 s.
+- **While it waits** the server option `@csa_rc_down` is set. The project is still listed, and
+  its ` ⇄` is in the bell colour in every picker. Enter on this project's row shows it, with its
+  message and the countdown. `:r` starts it at once: it clears the option and respawns the pane
+  in the same server. Ending the server and starting a new one would race: `kill-server`
+  returns before the server has gone, and a new client could reach the dying one.
+- **Found on every poll.** Every socket named `csr-*` in tmux's socket directory is asked
+  `#{?@csa_rc_down,1,0}#{@csa_rc_path}`. A project is listed only when the server answers and
+  its name is the one its path gives. A socket outlives its server: asking it fails, and it is
+  skipped. It is not removed, which could race a server that is starting.
+- **In the list.** A project with a remote control has ` ⇄` after its name, in every picker,
+  and is listed even with no session (§ Projects). While this project's remote control is
+  shown, its row has the Focused or Active look of a shown session: the Active colour, and the
+  mark that points at it while the client pane has the focus. The cursor goes to that row. The
+  footer on this project's row says `Enter:remote control` while it has one.
+- **Enter or Space on a project row.** This project's: shows its remote control when it has
+  one, running or waiting, otherwise nothing. Another project's: hops there, with `rc-show` when
+  it is listed with one. That project's picker shows it, and starts nothing (§ Other projects).
+- **Its sessions are not listed.** `claude agents --json` lists them as `kind: interactive`,
+  with no `id`, and a `<dir>-NN` name that is not the one claude.ai shows. Nothing in an entry
+  ties it to a remote control but its parent process, which is undocumented. The remote
+  control's own screen lists them.
 
 ## Terminals
 
@@ -685,8 +774,8 @@ the same moment cannot get the same.
 | `compat_version` | gate constant this server's topology was built with |
 | `restart_required` | marker: the picker found an incompatible server and killed it |
 | `project_path` | real filesystem path of the project |
-| `switch_target` | project path to hop to, and optionally what to do there: the `id` to show, or `new` or `agents` |
-| `pending_load` | what a hop asked for: an `id` to show, or `new` or `agents`; written by the launcher after a hop |
+| `switch_target` | project path to hop to, and optionally what to do there: the `id` to show, or `new`, `agents`, `rc` or `rc-show` |
+| `pending_load` | what a hop asked for: an `id` to show, or `new`, `agents`, `rc` or `rc-show`; written by the launcher after a hop |
 | `<state-root>/agents.json` | shared poll cache |
 
 The state dir is wiped when the recorded `picker_pane` is dead, as today: `term/<id>` holds pane
@@ -777,6 +866,22 @@ roughly 15% of a core per picker.
 - **Codes mosh drops.** mosh passes neither the dim attribute (SGR 2) nor a cursor colour (OSC 12
   and 112). So the dim look is a grey foreground, and the search field's cursor is a drawn cell,
   there only while the picker is the active pane (§ Verified).
+- **The remote control's server name.** Its prefix must match neither `cs-*` (claude-spaces) nor
+  `csa-*` (Shutdown would end it).
+- **The picker's variables in the remote control.** A tmux server takes the environment of the
+  process that starts it. Started with `CS_PICKER` and `CS_STATE_DIR`, every remote session
+  would carry them.
+- **The remote control's command as one string.** tmux runs a single string with the user's
+  shell, which may not be a POSIX one. Several arguments run without a shell.
+- **A trap for the remote control's Ctrl+C.** It reads its keys raw: the key never becomes a
+  SIGINT for the loop's shell, and it can take two while it shuts down. Its server counts them.
+  A stand-in that takes Ctrl+C as a signal hides this: the tests' one reads raw too.
+- **A raw terminal in the wait.** One that dies without restoring the terminal leaves Ctrl+C
+  as a plain key, and the wait could not be stopped. Reset it first.
+- **`remain-on-exit` to keep a remote control's last lines.** The output goes into the history,
+  and the screen shows only `Pane is dead`.
+- **A socket as proof of a server.** tmux leaves the socket of a server that ended. Ask the
+  server.
 
 ## Dropped from claude-spaces
 
@@ -799,6 +904,9 @@ to the entrypoint marker. The servers of a test run are in a socket directory of
   is not in a tool call, it sets no title. Tests set the pane title themselves to simulate agent
   view, a session opened from it, and a session's own title.
 - `--bg`, `stop` and `rm` edit the fixture.
+- `remote-control` records its arguments, directory and the picker's variables. It reads its
+  keys raw, as the real one does, and exits 0 on Ctrl+C (byte 3). Or it ends by itself at once,
+  with a message and status 3, leaving the terminal raw.
 - Transcripts are fixture files as well, so last activity, the age column and Finished, unseen
   can be tested, including a housekeeping record appended after the last turn.
 
@@ -829,7 +937,8 @@ to move.
 **The launcher** is tested with the real script, started in a pane of a second tmux server with
 a scratch `HOME`: launch, detach, re-attach, the prefix table, the preflight, the compatibility
 gate, a hop to another project, a new session started in another project, a shutdown that
-closes two views, and parking a terminal with a real client attached.
+closes two views, a remote control that outlives a shutdown, and parking a terminal with a real
+client attached.
 
 **Every test has been seen failing.** `run_breaks` holds one or more breaks per test:
 lines of `claude-spaces-agents` to damage and the tests that must go red. It applies each to a copy,
@@ -857,6 +966,9 @@ Checked on Claude Code 2.1.325, with throwaway background sessions in an isolate
 | `startedAt` | The process start. It changed when a stopped session was woken. |
 | Two clients on one session | Both stay attached and mirror the session. It has one size, which followed the second client. |
 | mosh | Checked on mosh 1.4.0 with tmux 3.7c, by recording what mosh-client writes. Dropped: SGR 2 (dim), and OSC 12 and 112 (cursor colour). tmux does not ask a mosh client for extended keys, and mosh drops the request when it is sent directly. Passed: the other attributes, 256 colours, cursor movement, `?25h` and `?25l`, focus events. On an 8-colour terminal tmux sends grey 245 as white, the 237 selection bar as black, and dim as dim. |
+| `claude remote-control` (2.1.332) | Run without the flag, from an untrusted scratch directory, in a tmux server of its own, shown through a nested `tmux attach` in a pane of another server. Its trust prompt worked through the nested client. Its keys arrived (space showed and hid the QR code). It redrew at a new size. The outer pane's title stayed the marker. With the outer server killed it kept running, and a new server's attach showed the same environment and session. Ctrl+C on an idle one: exit 0, its session's process gone, its server ended, the nested client exit 0. Its sessions are `kind: interactive` in `--json`, children of its process, and not in agent view. |
+| `claude remote-control`, from its code (2.1.332) | Keys are read raw: `if(C===3\|\|C===4){process.emit("SIGINT");return}`. SIGINT, SIGTERM and SIGHUP abort it, and it exits with `process.exit(ce?yQl:0)`, `ce=!nn.signal.aborted&&lt!=="single-session"`, `yQl=4`: 0 when asked to stop, 4 when it ended by itself. |
+| tmux 3.8 | A socket file outlives its server. `remain-on-exit failed` keeps a failed pane but pushes its output into the history. A command given as several arguments runs without `default-shell`. |
 
 Not verified:
 
@@ -875,6 +987,9 @@ Not verified:
   work was not tried. If such a session stayed `working`, the picker would take it for open:
   `:X` would say so, its terminal would stay, and `:S` would leave it alone.
 - **Older versions.** Only 2.1.325 was tested, so that is the preflight minimum.
+- **`claude remote-control --no-create-session-in-dir`.** The run above was without the flag:
+  its screen with no session, and sessions started from claude.ai, were not seen. Nor were
+  Ctrl+C while a session is at work, a failure such as no login, and worktree mode.
 
 ## Open questions
 

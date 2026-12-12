@@ -651,8 +651,8 @@ load_breaks << 'BREAKS'
 +     if [[ ! -v "tried[${id}]" && -v "AG_STATE[${id}]" ]]; then
 
 @@ the menu does not offer X and S | test_menu_below
--     MENU_KEYS=(p x D X S "" c v d s)
-+     MENU_KEYS=(p x D "" c v d s)
+-     MENU_KEYS=(p x D X S "" c v r d s)
++     MENU_KEYS=(p x D "" c v r d s)
 
 @@ the menu's X does nothing | test_e2e_below
 -           X) MENU_ACTIVE=0; cs_confirm_below stop; DIRTY=1 ;;
@@ -882,9 +882,9 @@ load_breaks << 'BREAKS'
 +       cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}" "${ENTRIES_ID[${SELECTED}]}"
 
 @@ the cursor stays on a project row after a hop | test_hop_writes_switch_target
--       cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}"
+-       cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}" "${act}"
 -       cs_sync_highlight_local
-+       cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}"
++       cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}" "${act}"
 
 @@ a digit acts on the cursor row, not on its own | test_jump_key_hops
 -   SELECTED=${JUMP_TARGET[${target}]}
@@ -908,7 +908,10 @@ load_breaks << 'BREAKS'
 +   [[ "${pending}" =~ ${ID_RE} ]] || return 0
 
 @@ this project's own row hops | test_hop_writes_switch_target
--       [[ "${ENTRIES_PATH[${SELECTED}]}" == "${PWD}" ]] && return 0
+-       if [[ "${ENTRIES_PATH[${SELECTED}]}" == "${PWD}" ]]; then
+-         cs_open_rc show || true
+-         return 0
+-       fi
 
 @@ with nothing shown the cursor is not put on this project's first session | test_hop_writes_switch_target
 -       local)
@@ -1345,6 +1348,167 @@ load_breaks << 'BREAKS'
 @@ the state dir's path is pasted into the focus hook | test_hook_injection_safe
 -   _tmux set-hook -g client-focus-in 'run-shell "touch \"\$CS_FOCUS_IN\""'
 +   _tmux set-hook -g client-focus-in "run-shell \"touch ${STATE_DIR}/focus_in\""
+
+# ── remote control ───────────────────────────────
+
+@@ it starts with a session of its own on claude.ai | test_rc_start_and_show
+-   claude remote-control --no-create-session-in-dir
++   claude remote-control
+
+@@ showing it sets the welcome marker | test_rc_start_and_show
+-   cs_client_respawn "${CS_T_RC}" "${STATE_DIR}/client.sh rc" || { cs_client_ensure; return 1; }
++   cs_client_respawn "${CS_T_WELCOME}" "${STATE_DIR}/client.sh rc" || { cs_client_ensure; return 1; }
+
+@@ its server does not say which project it is for | test_rc_start_and_show test_e2e_remote_control
+-           set -g @csa_rc_path "${PWD}" \; \
+
+@@ the client pane attaches to the view's server | test_rc_start_and_show
+-     printf '    env -u TMUX tmux -L %q attach -t rc\n' "$(cs_server_name "${PWD}" csr)"
++     printf '    env -u TMUX tmux -L %q attach -t rc\n' "$(cs_server_name "${PWD}")"
+
+@@ it gets the picker's variables | test_rc_env_clean
+-       unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
++       unset TMUX TMUX_PANE
+
+@@ Enter on this project's row does not show it | test_rc_shown_again test_e2e_remote_control
+-         cs_open_rc show || true
+
+@@ one that runs is started again | test_rc_shown_again
+-   if [[ "${st}" == "run" || ( "${st}" == "down" && "$1" != "start" ) ]]; then
++   if [[ "${st}" == "never" ]]; then
+
+@@ Enter does not show one that waits | test_rc_waiting
+-   if [[ "${st}" == "run" || ( "${st}" == "down" && "$1" != "start" ) ]]; then
++   if [[ "${st}" == "run" ]]; then
+
+@@ one Ctrl+C stops it | test_rc_quit_to_welcome test_e2e_remote_control
+-   status=$?
++   status=$?
++   ((status == 0)) && exit 0
+
+@@ Ctrl+C during the wait is ignored | test_rc_quit_in_wait
+-   trap 'exit 130' INT
++   trap '' INT
+
+@@ its server does not count Ctrl+C | test_rc_quick_double
+-           bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
++           bind -n C-c send-keys C-c
+
+@@ two Ctrl+C while it runs are not looked at | test_rc_quick_double
+-   [[ "${cc}" =~ ^[0-9]+$ ]] && ((cc >= 2)) && exit 0
+
+@@ a crash leaves the terminal raw for the wait | test_rc_quit_in_wait
+-   stty sane 2>/dev/null
+
+@@ a new one after a quit is not shown | test_rc_start_after_quit
+-     [[ "${st}" == "down" ]] && ((RC_SHOWN)) && return 0
++     ((RC_SHOWN)) && return 0
+
+@@ one that ends by itself stays ended | test_rc_restarts
+-   tmux set -g @csa_rc_down 1
++   exit 0
+
+@@ the wait does not grow | test_rc_restarts
+-   wait=$((wait * 2 > 300 ? 300 : wait * 2))
+
+@@ the wait does not go back after a run that lasted | test_rc_restarts
+-   ((SECONDS - started >= 6 * base)) && wait=${base}
+
+@@ one that waits is not marked | test_rc_restarts test_rc_rows test_rc_waiting
+-     [[ "${out}" == 1* ]] && RC_DOWN["${path}"]=1
+
+@@ one that waits is not listed | test_rc_restarts test_rc_rows
+-     [[ "${out}" == [01]/* ]] || continue
++     [[ "${out}" == 0/* ]] || continue
+
+@@ :r waits out one that waits | test_rc_waiting
+-       if [[ "${st}" == "down" ]]; then
++       if [[ "${st}" == "never" ]]; then
+
+@@ one started at once stays marked waiting | test_rc_waiting
+-         _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
++         _tmux respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
+
+@@ the mark of one that waits is not in the bell colour | test_rc_waiting
+-     if [[ -n "${rc_down}" ]]; then
++     if false; then
+
+@@ the bell mark is padded as if its escapes took columns | test_rc_waiting
+-       name_width=$((name_width + ${#rc_bell} - 1))
+
+@@ it stays highlighted after it quit | test_rc_quit_to_welcome
+-   RC_SHOWN=0
+-   [[ "${CLIENT_TITLE}" == "${CS_T_RC}" ]] && RC_SHOWN=1
++   [[ "${CLIENT_TITLE}" == "${CS_T_RC}" ]] && RC_SHOWN=1
+
+@@ the picker does not take the focus when it quits | test_rc_quit_to_welcome
+-       elif ((RC_SHOWN)); then
+-         # the remote control quit
+-         _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
+
+@@ a project with only a remote control is not listed | test_rc_rows test_rc_row_look
+-   for proj in "${!RC_PATHS[@]}"; do
+-     sessions["${proj}"]+=""
+-   done
+
+@@ a project with only a remote control is recent | test_rc_rows
+-     [[ -z "${sessions[${proj}]}" && -n "${RC_PATHS[${proj}]:-}" ]] && is_recent=0
+
+@@ a server named after another project is listed | test_rc_rows
+-     [[ "$(cs_server_name "${path}" csr)" == "${name}" ]] || continue
+
+@@ this project's row is not highlighted while it is shown | test_rc_row_look
+-           line_color="${CS_CLR_ACTIVE}"
+-           [[ "${picker_focused}" == "0" ]] && line_prefix="${focus_mark}"
++           :
+
+@@ no mark after a project's name | test_rc_row_look test_e2e_remote_control
+-       [[ -n "${RC_PATHS[${ENTRIES_PATH[${i}]}]:-}" ]] && rc_mark=" ⇄"
+
+@@ a long name is not cut to leave room for the mark | test_rc_row_look
+-       name_width=$((name_width - ${#rc_mark}))
+
+@@ the mark is padded as if a byte were a column | test_rc_row_look
+-         name+="${rc_mark}"
+-         name_width=$((name_width + 4))
++         name+="${rc_mark}"
++         name_width=$((name_width + 2))
+
+@@ the footer does not say what Enter does on this project's row | test_rc_row_look
+-     elif [[ "${selected_type}" == "project" && -n "${RC_PATHS[${PWD}]:-}" ]]; then
+-       cs_print_centered "${footer_line}" "Enter:remote control" "${width}"
+
+@@ a hop does not ask for the remote control | test_rc_hops
+-       [[ -n "${RC_PATHS[${ENTRIES_PATH[${SELECTED}]}]:-}" ]] && act="rc-show"
+
+@@ a picker drops rc-show | test_rc_hops
+- ACTION_RE='^(new|agents|rc|rc-show)$'
++ ACTION_RE='^(new|agents|rc)$'
+
+@@ the menu has no r | test_e2e_remote_control
+-           r) MENU_ACTIVE=0; cs_route_action rc ;;
+
+@@ Shutdown ends the remote controls too | test_e2e_remote_control
+-   for sock in "${TMUX_TMPDIR:-/tmp}/tmux-${UID}"/csa-*; do
++   for sock in "${TMUX_TMPDIR:-/tmp}/tmux-${UID}"/cs?-*; do
+
+@@ a new view shows its remote control at launch | test_e2e_remote_control
+-   cs_consume_pending_load
+-   # Nothing shown: give the picker the focus so the user can navigate at once.
++   cs_consume_pending_load
++   cs_open_rc show
++   # Nothing shown: give the picker the focus so the user can navigate at once.
+
+@@ a picker drops rc | test_e2e_remote_control_other_project
+- ACTION_RE='^(new|agents|rc|rc-show)$'
++ ACTION_RE='^(new|agents|rc-show)$'
+
+@@ a new view takes the focus from a remote control a hop asked for | test_e2e_remote_control_other_project
+-   [[ -n "${SHOWN}" ]] || ((RC_SHOWN)) || _tmux select-pane -t "${PICKER_PANE}"
++   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
+
+@@ remote control is not on prefix r | test_e2e_prefix_table
+-   cs_bind remote_control r send-keys -t "${PICKER_PANE}" $'\x18'
 
 # ── launcher ─────────────────────────────────────
 

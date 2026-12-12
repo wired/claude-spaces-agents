@@ -1493,18 +1493,20 @@ load_breaks << 'BREAKS'
 +   for sock in "${TMUX_TMPDIR:-/tmp}/tmux-${UID}"/cs?-*; do
 
 @@ a new view shows its remote control at launch | test_e2e_remote_control
+-   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
 -   cs_consume_pending_load
--   # Nothing shown: give the picker the focus so the user can navigate at once.
++   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
 +   cs_consume_pending_load
 +   cs_open_rc show
-+   # Nothing shown: give the picker the focus so the user can navigate at once.
 
 @@ a picker drops rc | test_e2e_remote_control_other_project
 - ACTION_RE='^(new|agents|rc|rc-show)$'
 + ACTION_RE='^(new|agents|rc-show)$'
 
-@@ a new view takes the focus from a remote control a hop asked for | test_e2e_remote_control_other_project
--   [[ -n "${SHOWN}" ]] || ((RC_SHOWN)) || _tmux select-pane -t "${PICKER_PANE}"
+@@ a new view takes the focus from what a hop asked for | test_e2e_remote_control_other_project test_e2e_agents_other_project
+-   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
+-   cs_consume_pending_load
++   cs_consume_pending_load
 +   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
 
 @@ remote control is not on prefix r | test_e2e_prefix_table

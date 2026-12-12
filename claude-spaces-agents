@@ -3372,10 +3372,10 @@ cs_picker_loop() {
   cs_follow
   cs_rescan
   cs_sync_highlight_local
-  cs_consume_pending_load
   # Nothing shown: give the picker the focus so the user can navigate at once.
-  # A remote control a hop asked for keeps it.
-  [[ -n "${SHOWN}" ]] || ((RC_SHOWN)) || _tmux select-pane -t "${PICKER_PANE}"
+  # What a hop asked for comes after, and puts the focus where it shows it.
+  [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
+  cs_consume_pending_load
 
   cs_picker_render
 

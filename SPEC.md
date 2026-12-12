@@ -443,7 +443,9 @@ none: its own project need not be at the top of the list.
 The launcher changes directory, initializes the target's state, and only then writes
 `pending_load`. Writing it earlier would lose it: state initialization wipes the directory of a
 server that is not running. The target's picker reads it at startup or on its next scan. A
-picker that does not know a value drops it: `new` is not an `id`.
+picker that does not know a value drops it: `new` is not an `id`. At startup it is done last,
+after the picker has taken the focus for a view with nothing shown: what it shows keeps the
+focus, a session, agent view or a remote control alike.
 
 Enter on the picker's own project row hops nowhere. It shows the project's remote control when
 one runs, and does nothing otherwise.
@@ -480,9 +482,9 @@ terminal keys, rename project, detach, reload, config).
 - **A prefix key from another pane means what is being looked at.** Pressed with the prefix
   while the picker is not focused, stop and remove act on `shown`, not on the row the cursor was
   left on. `shown` can be another project's session, opened from agent view. New session,
-  agent view and remote control act on the picker's own project. With nothing shown, stop and remove act on the
-  cursor row. The list is drawn again before the question, so the row asked about is the one
-  highlighted.
+  agent view and remote control act on the picker's own project. With nothing shown, stop and
+  remove act on the cursor row. The list is drawn again before the question, so the row asked
+  about is the one highlighted.
 - **Another project's session, stopped or removed from here.** That project's picker is not
   told. It finds out as it does when a session is ended from outside, and goes to the welcome
   screen if it was showing the session. The terminal is in that project's server and is killed

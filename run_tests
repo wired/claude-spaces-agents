@@ -4582,6 +4582,30 @@ test_e2e_remote_control() {
   assert_eq "back on the welcome screen" "$(e2e_client_title a)" "${CS_T_WELCOME}"
 }
 
+# :v on another project's row hops there. That project's new view opens agent
+# view, focused.
+test_e2e_agents_other_project() {
+  fake_add bbbbbbb1 done idle "Over there" "$(e2e_project b)"
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  local i
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "Over there" && break
+    sleep 0.1
+  done
+  e2e_picker_text a | grep -q "Over there" || { fail "the other project's session is not listed"; return 1; }
+  # the cursor starts on this project's row; the other project's is the next
+  e2e_keys a j : v
+  e2e_wait_up b || { fail "the other project's view never came up: $(e2e_outer_text | tail -3)"; return 1; }
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(e2e_client_title b)" == "claude agents" ]] && break
+    sleep 0.1
+  done
+  assert_eq "agent view in the other project" "$(e2e_client_title b)" "claude agents" || return 1
+  sleep 0.5
+  assert_eq "focused" "$(tmux -L "$(e2e_inner b)" display-message -p -t "$(cat "$(e2e_state b)/client_pane")" '#{pane_active}')" "1"
+}
+
 # :r on another project's row hops there. That project's new view starts its
 # remote control in its own directory and shows it, focused.
 test_e2e_remote_control_other_project() {
@@ -5065,6 +5089,7 @@ main() {
   run_test "shutdown closes every view"     test_e2e_shutdown_closes_every_view
   run_test "remote control, typed"          test_e2e_remote_control
   run_test "remote control, other project"  test_e2e_remote_control_other_project
+  run_test "agent view, other project"      test_e2e_agents_other_project
 
   echo ""
   echo "══════════════════════════════════"

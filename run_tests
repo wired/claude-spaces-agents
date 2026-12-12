@@ -86,6 +86,10 @@ load_functions() {
 #   attach.pid     pid of the last fake client
 #   cmd.log        one line per --bg / stop / rm
 #   winch.<id>     one line per SIGWINCH a fake client received
+#   rc.log         one line per `remote-control`: args|cwd|CS_PICKER|CS_STATE_DIR
+#   rc.pid         pid of the last fake remote control
+#   rc.quit        written when Ctrl+C ends it
+#   rc_crash       present: `remote-control` ends by itself at once, with a message
 write_fake_claude() {
   cat > "$1" << 'FAKE'
 #!/usr/bin/env bash
@@ -185,6 +189,28 @@ case "${1:-}" in
     fi
     jq --arg id "${2:-}" 'map(select(.id != $id))' "${list}" > "${list}.tmp" && mv "${list}.tmp" "${list}"
     echo "removed ${2:-}"
+    ;;
+  remote-control)
+    echo "${*:2}|${PWD}|${CS_PICKER:-}|${CS_STATE_DIR:-}" >> "${D}/rc.log"
+    echo $$ > "${D}/rc.pid"
+    # Like the real one, it reads its keys raw: Ctrl+C is byte 3, not a signal,
+    # and asked to stop it exits 0.
+    stty raw -echo 2>/dev/null
+    if [[ -f "${D}/rc_crash" ]]; then
+      # as a crash would, it leaves the terminal raw
+      printf 'Remote Control session expired.\r\n'
+      exit 3
+    fi
+    printf 'Remote Control · Connected\r\n'
+    while :; do
+      k=$(dd bs=1 count=1 2>/dev/null | od -An -tu1)
+      [[ -n "${k}" ]] || exit 1
+      if ((k == 3)); then
+        echo quit >> "${D}/rc.quit"
+        stty sane 2>/dev/null
+        exit 0
+      fi
+    done
     ;;
 esac
 FAKE
@@ -619,6 +645,56 @@ e2e_cleanup() {
   rm -rf "${TEST_TMP}/e2e"
 }
 
+# Every remote control a test started, of any project: they outlive the views
+rc_cleanup() {
+  local sock
+  for sock in "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"/csr-*; do
+    [[ -e "${sock}" ]] || continue
+    tmux -L "${sock##*/}" kill-server 2>/dev/null
+    rm -f "${sock}"
+  done
+}
+
+# The remote control server of project $1, this one by default
+rc_server() {
+  cs_server_name "${1:-${PWD}}" csr
+}
+
+rc_up() {
+  TMUX_SERVER="$(rc_server "${1:-${PWD}}")" _tmux has-session -t rc 2>/dev/null
+}
+
+# fake_rc_server <path> [down] [name path] — a remote control server as the
+# picker leaves one, running a stand-in; with down, one waiting to start again.
+# With a third argument it is named after that path instead.
+fake_rc_server() {
+  local -a extra=()
+  [[ "${2:-}" == "down" ]] && extra=(\; set -g @csa_rc_down 1)
+  TMUX_SERVER="$(rc_server "${3:-$1}")" _tmux -f /dev/null new-session -d -s rc sleep 99999 \; \
+    set -g @csa_rc_path "$1" "${extra[@]}"
+}
+
+# wait_title <title> — until the client pane has it, two seconds at most
+wait_title() {
+  local i
+  for ((i = 0; i < 40; i++)); do
+    [[ "$(client_title)" == "$1" ]] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+# wait_client_text <text> [seconds] — until the client pane shows it, two
+# seconds at most by default
+wait_client_text() {
+  local i
+  for ((i = 0; i < ${2:-2} * 20; i++)); do
+    _tmux capture-pane -p -t "${CLIENT_PANE}" 2>/dev/null | grep -q -- "$1" && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 # e2e_launch <project> — start the launcher there, in the outer server's pane
 e2e_launch() {
   mkdir -p "${TEST_TMP}/e2e/home" "${TEST_TMP}/e2e/run" "$(e2e_project a)" "$(e2e_project b)" "$(e2e_project "$1")"
@@ -748,6 +824,7 @@ cs_test_setup() {
 
 cs_test_teardown() {
   e2e_cleanup
+  rc_cleanup
   _tmux kill-server 2>/dev/null || true
   # tmux leaves the socket file of a server that ended
   rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/${TMUX_SERVER}"
@@ -756,6 +833,11 @@ cs_test_teardown() {
 
 cs_test_reset() {
   e2e_cleanup
+  rc_cleanup
+  RC_PATHS=()
+  RC_DOWN=()
+  RC_SHOWN=0
+  unset CS_RC_WAIT
   rm -rf "${FAKE_CLAUDE_DIR}" "${SEEN_DIR}" "${PROJECTS_DIR}/proj" "${STATE_DIR}/term"
   mkdir -p "${FAKE_CLAUDE_DIR}" "${SEEN_DIR}" "${PROJECTS_DIR}/proj" "${STATE_DIR}/term"
   rm -rf "${PWD}/.claude"
@@ -4016,7 +4098,7 @@ test_e2e_prefix_table() {
   local keys
   keys=$(tmux -L "$(e2e_inner a)" list-keys -T prefix | sed 's/  */ /g')
   local want
-  for want in 'prefix v send-keys' 'prefix x send-keys' 'prefix D send-keys' 'prefix c send-keys' \
+  for want in 'prefix v send-keys' 'prefix r send-keys' 'prefix x send-keys' 'prefix D send-keys' 'prefix c send-keys' \
               'prefix ` send-keys' 'prefix Tab send-keys' 'prefix q send-keys' 'prefix t send-keys'; do
     [[ "${keys}" == *"${want}"* ]] || { fail "not bound: ${want}"; return 1; }
   done
@@ -4429,6 +4511,410 @@ test_e2e_shutdown_closes_every_view() {
   e2e_wait_outer "launcher exit=" || { fail "the launcher did not return to the shell"; return 1; }
 }
 
+# The client pane title of that project's view
+e2e_client_title() {
+  tmux -L "$(e2e_inner "$1")" display-message -p -t "$(cat "$(e2e_state "$1")/client_pane")" '#{pane_title}' 2>/dev/null
+}
+
+# :r typed into the real picker. The remote control outlives a Shutdown, and the
+# next view of the project shows that same one on Enter. Two Ctrl+C stop it.
+test_e2e_remote_control() {
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  # with no session, the cursor starts on this project's row
+  e2e_keys a : r
+  local i
+  for ((i = 0; i < 40; i++)); do
+    [[ "$(e2e_client_title a)" == "${CS_T_RC}" ]] && break
+    sleep 0.1
+  done
+  assert_eq "client title" "$(e2e_client_title a)" "${CS_T_RC}" || return 1
+  rc_up "$(e2e_project a)" || { fail "no remote control server"; return 1; }
+  assert_eq "where it ran" "$(cut -d'|' -f2 "${FAKE_CLAUDE_DIR}/rc.log")" "$(e2e_project a)" || return 1
+
+  # Shutdown, then yes
+  e2e_keys a C-v y
+  for ((i = 0; i < 80; i++)); do
+    tmux -L "$(e2e_inner a)" has-session 2>/dev/null || break
+    sleep 0.1
+  done
+  ! tmux -L "$(e2e_inner a)" has-session 2>/dev/null || { fail "setup: the view is still up"; return 1; }
+  rc_up "$(e2e_project a)" || { fail "Shutdown ended the remote control"; return 1; }
+  e2e_wait_outer "launcher exit=" || { fail "the launcher did not return to the shell"; return 1; }
+
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up again"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "⇄" && break
+    sleep 0.1
+  done
+  e2e_picker_text a | grep -q "⇄" || { fail "the project's row has no mark"; return 1; }
+  [[ "$(e2e_client_title a)" != "${CS_T_RC}" ]] || { fail "it is shown at launch, before Enter"; return 1; }
+  e2e_keys a Enter
+  for ((i = 0; i < 40; i++)); do
+    [[ "$(e2e_client_title a)" == "${CS_T_RC}" ]] && break
+    sleep 0.1
+  done
+  assert_eq "shown again" "$(e2e_client_title a)" "${CS_T_RC}" || return 1
+  assert_eq "the same one" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1" || return 1
+
+  # two Ctrl+C: the first ends claude, the second, in the wait, stops it
+  local client
+  client=$(cat "$(e2e_state a)/client_pane")
+  tmux -L "$(e2e_inner a)" send-keys -t "${client}" C-c
+  for ((i = 0; i < 40; i++)); do
+    tmux -L "$(e2e_inner a)" capture-pane -p -t "${client}" | grep -q "starting again in" && break
+    sleep 0.1
+  done
+  tmux -L "$(e2e_inner a)" capture-pane -p -t "${client}" | grep -q "starting again in" \
+    || { fail "one Ctrl+C did not start the wait"; return 1; }
+  rc_up "$(e2e_project a)" || { fail "one Ctrl+C stopped it"; return 1; }
+  tmux -L "$(e2e_inner a)" send-keys -t "${client}" C-c
+  for ((i = 0; i < 40; i++)); do
+    rc_up "$(e2e_project a)" || break
+    sleep 0.1
+  done
+  ! rc_up "$(e2e_project a)" || { fail "a second Ctrl+C did not stop it"; return 1; }
+  for ((i = 0; i < 40; i++)); do
+    [[ "$(e2e_client_title a)" == "${CS_T_WELCOME}" ]] && break
+    sleep 0.1
+  done
+  assert_eq "back on the welcome screen" "$(e2e_client_title a)" "${CS_T_WELCOME}"
+}
+
+# :v on another project's row hops there. That project's new view opens agent
+# view, focused.
+test_e2e_agents_other_project() {
+  fake_add bbbbbbb1 done idle "Over there" "$(e2e_project b)"
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  local i
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "Over there" && break
+    sleep 0.1
+  done
+  e2e_picker_text a | grep -q "Over there" || { fail "the other project's session is not listed"; return 1; }
+  # the cursor starts on this project's row; the other project's is the next
+  e2e_keys a j : v
+  e2e_wait_up b || { fail "the other project's view never came up: $(e2e_outer_text | tail -3)"; return 1; }
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(e2e_client_title b)" == "claude agents" ]] && break
+    sleep 0.1
+  done
+  assert_eq "agent view in the other project" "$(e2e_client_title b)" "claude agents" || return 1
+  sleep 0.5
+  assert_eq "focused" "$(tmux -L "$(e2e_inner b)" display-message -p -t "$(cat "$(e2e_state b)/client_pane")" '#{pane_active}')" "1"
+}
+
+# :r on another project's row hops there. That project's new view starts its
+# remote control in its own directory and shows it, focused.
+test_e2e_remote_control_other_project() {
+  fake_add bbbbbbb1 done idle "Over there" "$(e2e_project b)"
+  e2e_launch a
+  e2e_wait_up a || { fail "the picker never came up"; return 1; }
+  local i
+  for ((i = 0; i < 40; i++)); do
+    e2e_picker_text a | grep -q "Over there" && break
+    sleep 0.1
+  done
+  e2e_picker_text a | grep -q "Over there" || { fail "the other project's session is not listed"; return 1; }
+  # the cursor starts on this project's row; the other project's is the next
+  e2e_keys a j : r
+  e2e_wait_up b || { fail "the other project's view never came up: $(e2e_outer_text | tail -3)"; return 1; }
+  for ((i = 0; i < 60; i++)); do
+    [[ "$(e2e_client_title b)" == "${CS_T_RC}" ]] && break
+    sleep 0.1
+  done
+  assert_eq "shown in the other project" "$(e2e_client_title b)" "${CS_T_RC}" || return 1
+  assert_eq "started there" "$(cut -d'|' -f2 "${FAKE_CLAUDE_DIR}/rc.log")" "$(e2e_project b)" || return 1
+  ! rc_up "$(e2e_project a)" || { fail "started in the first project too"; return 1; }
+  sleep 0.5
+  assert_eq "focused" "$(tmux -L "$(e2e_inner b)" display-message -p -t "$(cat "$(e2e_state b)/client_pane")" '#{pane_active}')" "1"
+}
+
+# ── Tests: remote control ────────────────────────
+
+# :r starts this project's remote control, in a server of its own, and shows it
+# in the client pane, focused. The session that was shown lets go of the window.
+test_rc_start_and_show() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  cs_show_session aaaaaaa1 || { fail "setup failed"; return 1; }
+  select_row aaaaaaa1 || return 1
+  cs_route_action rc
+  wait_for "${FAKE_CLAUDE_DIR}/rc.log" || { fail "remote control never ran"; return 1; }
+  assert_eq "how and where it ran" "$(cut -d'|' -f1,2 "${FAKE_CLAUDE_DIR}/rc.log")" \
+    "--no-create-session-in-dir|${PWD}" || return 1
+  assert_eq "client title" "$(client_title)" "${CS_T_RC}" || return 1
+  wait_client_text "Remote Control · Connected" || { fail "the client pane does not show it"; return 1; }
+  look
+  assert_eq "remote control shown" "${RC_SHOWN}" "1" || return 1
+  assert_eq "no session shown" "${SHOWN}" "" || return 1
+  assert_eq "none displayed" "${DISPLAYED}" "" || return 1
+  assert_eq "the project it is for" \
+    "$(TMUX_SERVER="$(rc_server)" _tmux display-message -p -t rc '#{@csa_rc_path}')" "${PWD}" || return 1
+  assert_eq "the cursor" "${ENTRIES_ID[${SELECTED}]}" "$(own_row)" || return 1
+  assert_eq "focused" "$(_tmux display-message -p -t "${CLIENT_PANE}" '#{pane_active}')" "1"
+}
+
+# The picker's own variables stay out of the remote control: a remote session
+# that ran this script would take itself for this picker.
+test_rc_env_clean() {
+  CS_PICKER=1 CS_STATE_DIR="${STATE_DIR}" cs_route_action rc
+  wait_for "${FAKE_CLAUDE_DIR}/rc.log" || { fail "remote control never ran"; return 1; }
+  assert_eq "CS_PICKER and CS_STATE_DIR" "$(cut -d'|' -f3,4 "${FAKE_CLAUDE_DIR}/rc.log")" "|"
+}
+
+# While it runs, :r and Enter on this project's row only show it. Switching to a
+# session leaves it running.
+test_rc_shown_again() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  cs_route_action rc
+  wait_for "${FAKE_CLAUDE_DIR}/rc.pid" || { fail "remote control never ran"; return 1; }
+  local pid
+  pid=$(cat "${FAKE_CLAUDE_DIR}/rc.pid")
+  cs_show_session aaaaaaa1 || { fail "switch failed"; return 1; }
+  assert_eq "not shown after a switch" "${RC_SHOWN}" "0" || return 1
+  rc_up || { fail "it ended with the switch"; return 1; }
+  select_row "$(own_row)" || return 1
+  cs_activate_selected
+  assert_eq "Enter on this project's row" "$(client_title)" "${CS_T_RC}" || return 1
+  assert_eq "shown" "${RC_SHOWN}" "1" || return 1
+  cs_route_action rc
+  cs_show_session aaaaaaa1 || { fail "switch failed"; return 1; }
+  cs_route_action rc
+  assert_eq ":r again" "$(client_title)" "${CS_T_RC}" || return 1
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1" || return 1
+  assert_eq "the same one" "$(cat "${FAKE_CLAUDE_DIR}/rc.pid")" "${pid}"
+}
+
+# It takes two Ctrl+C to stop it: the first ends claude, and it is started
+# again after a wait, as after any end; the second, in the wait, stops it. The
+# client pane goes to the welcome screen, the picker takes the focus, and
+# nothing starts it again: this project's row shows nothing.
+test_rc_quit_to_welcome() {
+  cs_route_action rc
+  wait_client_text "Remote Control · Connected" || { fail "it is not shown"; return 1; }
+  look
+  _tmux send-keys -t "${CLIENT_PANE}" C-c
+  wait_client_text "ended (status 0). Ctrl+C leaves it stopped." || { fail "one Ctrl+C did not start the wait"; return 1; }
+  [[ -s "${FAKE_CLAUDE_DIR}/rc.quit" ]] || { fail "it was not asked to quit"; return 1; }
+  rc_up || { fail "one Ctrl+C stopped it"; return 1; }
+  wait_client_text "starting again in" || { fail "no countdown"; return 1; }
+  _tmux send-keys -t "${CLIENT_PANE}" C-c
+  wait_title "${CS_T_WELCOME}" || { fail "the client pane is not back on the welcome screen: $(client_title)"; return 1; }
+  look
+  assert_eq "not shown" "${RC_SHOWN}" "0" || return 1
+  ! rc_up || { fail "its server is still up"; return 1; }
+  assert_eq "the picker has the focus" "$(_tmux display-message -p -t "${PICKER_PANE}" '#{pane_active}')" "1" || return 1
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  select_row "$(own_row)" || return 1
+  cs_activate_selected
+  assert_eq "this project's row" "$(client_title)" "${CS_T_WELCOME}" || return 1
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1"
+}
+
+# One that ends by itself, not by Ctrl+C, keeps its last lines on screen and
+# starts again in its own server after a wait, listed as waiting meanwhile. The
+# wait doubles while it keeps ending fast, and is back at the start after a run
+# that lasted. CS_RC_WAIT=1 makes the first wait 1 s, and a run long after 6 s.
+test_rc_restarts() {
+  export CS_RC_WAIT=1
+  touch "${FAKE_CLAUDE_DIR}/rc_crash"
+  cs_route_action rc
+  wait_client_text "session expired" || { fail "its last lines are not on screen"; return 1; }
+  wait_client_text "ended (status 3). Ctrl+C leaves it stopped." || { fail "no word of its end"; return 1; }
+  wait_client_text "starting again in" || { fail "no countdown"; return 1; }
+  cs_rc_refresh
+  assert_eq "listed" "${RC_PATHS[${PWD}]:-}" "1" || return 1
+  assert_eq "waiting" "${RC_DOWN[${PWD}]:-}" "1" || return 1
+  wait_client_text "starting again in 2 s" 4 || { fail "the wait did not double"; return 1; }
+  rm -f "${FAKE_CLAUDE_DIR}/rc_crash"
+  wait_client_text "Remote Control · Connected" 6 || { fail "it did not start again"; return 1; }
+  rc_up || { fail "its server is gone"; return 1; }
+  cs_rc_refresh
+  assert_eq "running again" "${RC_DOWN[${PWD}]:-}" "" || return 1
+  # A run that lasted: the next wait is the first one again. Each countdown
+  # before it left its line on screen: this is the next one.
+  sleep 6.5
+  local before i last
+  before=$(_tmux capture-pane -p -t "${CLIENT_PANE}" | grep -c "starting again in")
+  kill "$(cat "${FAKE_CLAUDE_DIR}/rc.pid")"
+  for ((i = 0; i < 60; i++)); do
+    (($(_tmux capture-pane -p -t "${CLIENT_PANE}" | grep -c "starting again in") > before)) && break
+    sleep 0.05
+  done
+  last=$(_tmux capture-pane -p -t "${CLIENT_PANE}" | grep "starting again in" | tail -1)
+  [[ "${last}" == "starting again in 1 s"* ]] || { fail "the wait is not back at the start: ${last}"; return 1; }
+}
+
+# Two quick Ctrl+C stop it too, before any wait: it may take both while it
+# shuts down, or leave the second for the next one, so its server counts them.
+test_rc_quick_double() {
+  cs_route_action rc
+  wait_client_text "Remote Control · Connected" || { fail "it is not shown"; return 1; }
+  look
+  _tmux send-keys -t "${CLIENT_PANE}" C-c C-c
+  wait_title "${CS_T_WELCOME}" || { fail "two quick Ctrl+C did not stop it: $(_tmux capture-pane -p -t "${CLIENT_PANE}" | grep -v '^$' | tail -2 | tr '\n' '|')"; return 1; }
+  ! rc_up || { fail "its server is still up"; return 1; }
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1"
+}
+
+# :r right after a stop, before a scan has seen the welcome screen, starts a
+# new one and shows it.
+test_rc_start_after_quit() {
+  cs_route_action rc
+  wait_client_text "Remote Control · Connected" || { fail "it is not shown"; return 1; }
+  look
+  _tmux send-keys -t "${CLIENT_PANE}" C-c
+  wait_client_text "starting again in" || { fail "no countdown"; return 1; }
+  _tmux send-keys -t "${CLIENT_PANE}" C-c
+  wait_title "${CS_T_WELCOME}" || { fail "the client pane is not back on the welcome screen: $(client_title)"; return 1; }
+  cs_route_action rc
+  assert_eq "shown" "$(client_title)" "${CS_T_RC}" || return 1
+  wait_client_text "Remote Control · Connected" || { fail "the new one is not on screen"; return 1; }
+  assert_eq "started twice" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "2"
+}
+
+# Ctrl+C while it waits to start again leaves it stopped, also after a crash that
+# left the terminal raw.
+test_rc_quit_in_wait() {
+  export CS_RC_WAIT=5
+  touch "${FAKE_CLAUDE_DIR}/rc_crash"
+  cs_route_action rc
+  wait_client_text "starting again in" || { fail "no countdown"; return 1; }
+  _tmux send-keys -t "${CLIENT_PANE}" C-c
+  wait_title "${CS_T_WELCOME}" || { fail "the client pane is not back on the welcome screen: $(client_title)"; return 1; }
+  ! rc_up || { fail "its server is still up"; return 1; }
+  sleep 1
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1"
+}
+
+# One that waits to start again has its mark in the bell colour, in every
+# picker, its name still in its row. Enter on this project's row shows it, and
+# :r starts it at once.
+test_rc_waiting() {
+  fake_add aaaaaaa1 done idle "alpha"
+  fake_rc_server /work/a-project-whose-name-is-far-too-long-for-the-picker down
+  export CS_RC_WAIT=30
+  touch "${FAKE_CLAUDE_DIR}/rc_crash"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  select_row "$(own_row)" || return 1
+  cs_route_action rc
+  wait_client_text "starting again in" || { fail "no countdown"; return 1; }
+  cs_show_session aaaaaaa1 || { fail "switch failed"; return 1; }
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  local -a row
+  screen_rows 40 20 colors
+  assert_eq "bell marks" "$(printf '%s\n' "${row[@]}" | grep -c $'\e\\[31m⇄')" "2" || return 1
+  screen_rows 40 20
+  local line
+  line=$(printf '%s\n' "${row[@]}" | grep -- "-picker ⇄")
+  line="${line%"${line##*[! ]}"}"
+  [[ "${line}" == "..."* ]] || { fail "a long name is not cut before the mark: $(printf '%q' "${line}")"; return 1; }
+  ((${#line} <= 38)) || { fail "the row is ${#line} columns: $(printf '%q' "${line}")"; return 1; }
+  select_row "$(own_row)" || return 1
+  cs_activate_selected
+  assert_eq "Enter on this project's row" "$(client_title)" "${CS_T_RC}" || return 1
+  wait_client_text "starting again in" || { fail "it is not shown waiting"; return 1; }
+  rm -f "${FAKE_CLAUDE_DIR}/rc_crash"
+  cs_route_action rc
+  wait_client_text "Remote Control · Connected" || { fail ":r did not start it at once"; return 1; }
+  assert_eq "started twice" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "2" || return 1
+  cs_rc_refresh
+  assert_eq "no longer waiting" "${RC_DOWN[${PWD}]:-}" ""
+}
+
+# A project with a remote control is listed in every picker, sessions or not,
+# also while it waits to start again. With no session, it sorts among the
+# projects that are not recent. A server whose name is not its project's is not
+# listed.
+test_rc_rows() {
+  local now
+  now=$(date +%s)
+  fake_add aaaaaaa1 done idle "mine"
+  fake_add bbbbbbb1 done idle "old" "/work/old"
+  fake_transcript aaaaaaa1 $((now - 30))
+  fake_transcript bbbbbbb1 $((now - 86400))
+  fake_rc_server /work/rc-only
+  fake_rc_server /work/rc-down down
+  fake_rc_server /work/rc-misnamed "" /work/elsewhere
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  assert_eq "projects" "$(project_names)" "project|old|rc-down|rc-only|" || return 1
+  assert_eq "waiting" "${!RC_DOWN[*]}" "/work/rc-down"
+}
+
+# This project's row, while its remote control is shown: the Active colour, and
+# the mark that points at what is shown. A project whose remote control runs has
+# ⇄ after its name, and on this project's row the footer says what Enter does.
+test_rc_row_look() {
+  fake_add bbbbbbb1 done idle "theirs" "/work/other"
+  fake_rc_server /work/other
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  select_row "$(own_row)" || return 1
+  cs_route_action rc
+  wait_title "${CS_T_RC}" || { fail "it is not shown"; return 1; }
+  local -a row
+  # 1 top bar, 2 the other project, 3 its session, 4 empty, 5 this project
+  screen_rows 40 20
+  [[ "${row[2]}" == *"other ⇄"* ]] || { fail "no mark on the other project: $(printf '%q' "${row[2]}")"; return 1; }
+  [[ "${row[5]}" == *"< project ⇄"* ]] || { fail "this project's row: $(printf '%q' "${row[5]}")"; return 1; }
+  printf '%s\n' "${row[@]}" | grep -q "Enter:remote control" || { fail "the footer does not say what Enter does"; return 1; }
+  screen_rows 40 20 colors
+  # tmux gives the Active colour back as bold, then green
+  [[ "${row[5]}" == *$'\e[1m\e[32m< project'* ]] || { fail "this project's row is not in the Active colour: $(printf '%q' "${row[5]}")"; return 1; }
+  # A name too long for the row is cut so the mark still fits: in 40 columns a
+  # project's row has 38 for its name.
+  fake_rc_server /work/a-project-whose-name-is-far-too-long-for-the-picker
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  screen_rows 40 20
+  local line
+  line=$(printf '%s\n' "${row[@]}" | grep -- "-picker ⇄")
+  line="${line%"${line##*[! ]}"}"
+  [[ "${line}" == "..."* ]] || { fail "a long name is not cut before the mark: $(printf '%q' "${line}")"; return 1; }
+  ((${#line} <= 38)) || { fail "the row is ${#line} columns: $(printf '%q' "${line}")"; return 1; }
+}
+
+# A hop from another project's row asks its picker to show its remote control,
+# only when one runs there. That picker shows it, and starts nothing.
+test_rc_hops() {
+  fake_add aaaaaaa1 done idle "mine"
+  fake_add bbbbbbb1 done idle "theirs" "/work/other"
+  fake_add ccccccc1 done idle "plain" "/work/plain"
+  fake_rc_server /work/other
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  cs_rescan
+  select_row "__proj_/work/other__" || return 1
+  cs_activate_selected
+  assert_eq "to one that runs" "$(cat "${STATE_DIR}/switch_target")" $'/work/other\nrc-show' || return 1
+  rm -f "${STATE_DIR}/switch_target"
+  select_row "__proj_/work/plain__" || return 1
+  cs_activate_selected
+  assert_eq "to one that does not" "$(sed -n 2p "${STATE_DIR}/switch_target")" "" || return 1
+  rm -f "${STATE_DIR}/switch_target"
+
+  echo rc-show > "${STATE_DIR}/pending_load"
+  cs_consume_pending_load
+  assert_eq "arriving, none runs here" "$(client_title)" "${CS_T_WELCOME}" || return 1
+  [[ ! -f "${FAKE_CLAUDE_DIR}/rc.log" ]] || { fail "a hop started one"; return 1; }
+  cs_route_action rc
+  wait_for "${FAKE_CLAUDE_DIR}/rc.pid" || { fail "remote control never ran"; return 1; }
+  cs_show_session aaaaaaa1 || { fail "switch failed"; return 1; }
+  echo rc-show > "${STATE_DIR}/pending_load"
+  cs_consume_pending_load
+  assert_eq "arriving, one runs here" "$(client_title)" "${CS_T_RC}" || return 1
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log")" "1"
+}
+
 # ── Main ─────────────────────────────────────────
 main() {
   echo "claude-spaces-agents tests"
@@ -4526,6 +5012,19 @@ main() {
   run_test "commands follow the cursor"     test_route_actions
   run_test "pending_load shows session"     test_pending_load_shows_session
 
+  run_test "rc start and show"              test_rc_start_and_show
+  run_test "rc env clean"                   test_rc_env_clean
+  run_test "rc shown again"                 test_rc_shown_again
+  run_test "rc quit to welcome"             test_rc_quit_to_welcome
+  run_test "rc restarts"                    test_rc_restarts
+  run_test "rc quick double Ctrl+C"         test_rc_quick_double
+  run_test "rc start after a quit"          test_rc_start_after_quit
+  run_test "rc quit in the wait"            test_rc_quit_in_wait
+  run_test "rc waiting"                     test_rc_waiting
+  run_test "rc rows"                        test_rc_rows
+  run_test "rc row look"                    test_rc_row_look
+  run_test "rc hops"                        test_rc_hops
+
   run_test "term opens in session cwd"      test_term_opens_in_session_cwd
   run_test "term keys need a session"       test_term_keys_need_a_session
   run_test "term survives switch"           test_term_survives_switch
@@ -4588,6 +5087,9 @@ main() {
   run_test "projects with alike paths"      test_e2e_alike_projects
   run_test "alike paths, shared before"     test_e2e_alike_projects_shared_before
   run_test "shutdown closes every view"     test_e2e_shutdown_closes_every_view
+  run_test "remote control, typed"          test_e2e_remote_control
+  run_test "remote control, other project"  test_e2e_remote_control_other_project
+  run_test "agent view, other project"      test_e2e_agents_other_project
 
   echo ""
   echo "══════════════════════════════════"

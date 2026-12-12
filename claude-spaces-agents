@@ -79,12 +79,14 @@ TERMINAL_HEIGHT="35%"
 TERMINAL_WIDTH="45%"
 MIN_CLAUDE_WIDTH=60
 MIN_CLAUDE_HEIGHT=10
+# The tmux server of project $1's view, or with $2 = csr, of its remote control.
+# Neither prefix may start with `cs-`: claude-spaces takes those for its own.
 cs_server_name() {
   local sum tail
   sum=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
   tail="${1: -30}"
   tail="${tail//\//-}"
-  printf 'csa-%s-%s' "$tail" "$sum"
+  printf '%s-%s-%s' "${2:-csa}" "$tail" "$sum"
 }
 TMUX_SERVER=$(cs_server_name "$PWD")
 TMUX_CONF="${HOME}/.tmux.conf"
@@ -95,6 +97,12 @@ declare -gA JUMP_SLOT=()
 declare -gA JUMP_TARGET=()
 declare -gA MARKED=()
 MARK_LAST=-1
+# Every project with a remote control, as of the last poll, and of those the
+# ones waiting to start again
+declare -gA RC_PATHS=()
+declare -gA RC_DOWN=()
+# 1 while the client pane shows this project's remote control
+RC_SHOWN=0
 # ── Color defaults (terminal-safe ANSI) ──────────
 CS_CLR_HEADER_BG='\e[7m'
 CS_CLR_ACTIVE='\e[1;32m'
@@ -110,7 +118,7 @@ CS_CLR_BELL_MENU='\e[1;33m'
 CS_CLR_SEARCH_BAR='\e[30;42m'
 CS_CLR_BOLD='\e[1m'
 # What a hop can ask the target's picker to do, besides showing a session
-ACTION_RE='^(new|agents)$'
+ACTION_RE='^(new|agents|rc|rc-show)$'
 # Values from `claude agents --json` are checked against these before use
 ID_RE='^[0-9a-f]{8}$'
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -119,6 +127,7 @@ UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 CS_T_SWITCHING="claude-spaces-agents:switching"
 CS_T_WELCOME="claude-spaces-agents:welcome"
 CS_T_AGENTS="claude-spaces-agents:agents"
+CS_T_RC="claude-spaces-agents:remote-control"
 
 # ── tmux wrapper ─────────────────────────────────
 _tmux() {
@@ -290,6 +299,7 @@ cs_create_default_config() {
 # bind_close=x
 # bind_remove=D
 # bind_agents=v
+# bind_remote_control=r
 # bind_rename_project=p
 # bind_shutdown=s
 # bind_reload=R
@@ -324,6 +334,7 @@ cs_help_text() {
   echo "    h/l            Move between panes"
   echo "    /              Search sessions"
   echo "    :              Command menu"
+  echo "    :r             Remote control: start or show it"
   echo "    :X             Stop this session and those below"
   echo "    :S             Delete the stopped ones from here down"
   echo "    ?              Help      Q  Detach    R  Reload"
@@ -339,6 +350,7 @@ cs_help_text() {
   echo "    a              Literal grave (\`)"
   echo "    c  New   x  Stop   D  Remove"
   echo "    v              Agent view (/resume there for older ones)"
+  echo "    r              Remote control: start or show it"
   echo "    s  Shutdown    R  Reload picker   +  Refresh"
   echo "    z              Zoom pane"
   echo "    :              Command menu"
@@ -955,6 +967,7 @@ cs_compute_unseen() {
 # A list read with nobody attached ($1=2) is drawn, and nothing is ended on it.
 cs_poll() {
   cs_agents_refresh "${1:-0}" || return 1
+  cs_rc_refresh
   cs_activity_refresh
   cs_seen_refresh "${1:-0}"
   ((${1:-0} == 2)) || cs_term_sweep
@@ -1100,6 +1113,10 @@ cs_build_all_entries() {
     proj="${AG_CWD[${id}]%%/.claude/worktrees/*}"
     [[ -n "${proj}" ]] && sessions["${proj}"]+="${id} "
   done
+  # and every project whose remote control runs, sessions or not
+  for proj in "${!RC_PATHS[@]}"; do
+    sessions["${proj}"]+=""
+  done
 
   local projs="" sorted=""
   for proj in "${!sessions[@]}"; do
@@ -1131,6 +1148,9 @@ cs_build_all_entries() {
     done
     # this project with no session yet: where its first one will put it
     [[ -z "${sessions[${proj}]}" ]] && is_recent=1
+    # One with nothing but a remote control is listed in every picker. It sorts
+    # the same in each, its own too.
+    [[ -z "${sessions[${proj}]}" && -n "${RC_PATHS[${proj}]:-}" ]] && is_recent=0
     if ((is_recent)); then
       recent_in+="${recent_in:+$'\n'}${leaf,,}"$'\x1f'"${proj}"
     else
@@ -1270,7 +1290,7 @@ MENU_LABELS=()
 cs_menu_init() {
   # Stop and Remove are for a session, of this project or of another
   if [[ "${ENTRIES_TYPE[${SELECTED}]:-}" == "local" || "${ENTRIES_TYPE[${SELECTED}]:-}" == "remote" ]]; then
-    MENU_KEYS=(p x D X S "" c v d s)
+    MENU_KEYS=(p x D X S "" c v r d s)
     MENU_LABELS=(
       "Rename project"
       "Stop"
@@ -1280,16 +1300,18 @@ cs_menu_init() {
       ""
       "New session"
       "Agent view"
+      "Remote control"
       "Detach"
       "Shutdown"
     )
   else
-    MENU_KEYS=(p "" c v d s)
+    MENU_KEYS=(p "" c v r d s)
     MENU_LABELS=(
       "Rename project"
       ""
       "New session"
       "Agent view"
+      "Remote control"
       "Detach"
       "Shutdown"
     )
@@ -1565,6 +1587,7 @@ cs_fingerprint() {
   [[ -n "${_pf}" ]] || _pf=$(_tmux display-message -t "${PICKER_PANE}" -p '#{pane_active}' 2>/dev/null || echo "1")
   local _fpv="focus:${_pf}|menu:${MENU_ACTIVE}|search:${SEARCH_ACTIVE}:${SEARCH_TERM}:${SEARCH_FIELD_FOCUSED}|"
   _fpv+="shown:${SHOWN}|msg:${FOOTER_MSG}|err:${POLL_ERROR}|"
+  _fpv+="rc:${RC_SHOWN}:${!RC_PATHS[*]}:${!RC_DOWN[*]}:${RC_DOWN[*]}|"
   local i
   for ((i = 0; i < ${#ENTRIES_ID[@]}; i++)); do
     _fpv+="${ENTRIES_ID[${i}]}:${ENTRIES_STATUS[${i}]}:${ENTRIES_MTIME[${i}]}:${ENTRIES_NAME[${i}]}:"
@@ -1626,12 +1649,15 @@ cs_client_write_scripts() {
   } > "${welcome}"
   {
     echo '#!/usr/bin/env bash'
-    echo '# $1 = attach | agents, $2 = job id'
+    echo '# $1 = attach | agents | rc, $2 = job id'
     echo 'export CLAUDE_CODE_DISABLE_AGENT_VIEW=0'
     # From the project root: /resume in agent view lists the repository it was opened from.
     printf 'if cd %q; then\n' "${PWD}"
     echo '  if [[ "$1" == "agents" ]]; then'
     echo '    claude agents'
+    echo '  elif [[ "$1" == "rc" ]]; then'
+    # the project's remote control runs in a tmux server of its own
+    printf '    env -u TMUX tmux -L %q attach -t rc\n' "$(cs_server_name "${PWD}" csr)"
     echo '  else'
     echo '    claude attach "$2"'
     echo '  fi'
@@ -1678,6 +1704,7 @@ cs_client_ensure() {
         resize-pane -t "${PICKER_PANE}" -x "${PICKER_WIDTH}" 2>/dev/null || true
   cs_set_displayed ""
   SHOWN=""
+  RC_SHOWN=0
 }
 
 # The only way the client pane is ever respawned. The marker title is set in the
@@ -1696,6 +1723,7 @@ cs_client_respawn() {
 cs_show_welcome() {
   cs_set_displayed ""
   SHOWN=""
+  RC_SHOWN=0
   cs_client_respawn "${CS_T_WELCOME}" "${STATE_DIR}/welcome.sh" || cs_client_ensure
   # Only now, with no client attached, does the terminal leave the window.
   cs_term_park_shown
@@ -1716,6 +1744,7 @@ cs_show_session() {
     cs_slot_sweep
     return 1
   fi
+  RC_SHOWN=0
   cs_set_displayed "${id}"
   SHOWN="${id}"
   cs_cleanup_new_session "${id}"
@@ -1727,6 +1756,7 @@ cs_open_agents() {
   [[ -n "${SHOWN}" ]] && cs_mark_seen "${SHOWN}"
   if cs_client_respawn "${CS_T_AGENTS}" "${STATE_DIR}/client.sh agents"; then
     SHOWN=""
+    RC_SHOWN=0
     _tmux select-pane -t "${CLIENT_PANE}" 2>/dev/null || true
   else
     cs_client_ensure
@@ -1756,7 +1786,7 @@ cs_shown_at_startup() {
 cs_follow() {
   local title="${CLIENT_TITLE}"
   [[ -n "${title}" ]] || return 0
-  local prev="${SHOWN}"
+  local prev="${SHOWN}" prev_rc="${RC_SHOWN}"
   case "${title}" in
     "${CS_T_SWITCHING}")
       # a switch made here: shown was set by it
@@ -1769,9 +1799,15 @@ cs_follow() {
         cs_set_displayed ""
         cs_term_park_shown
         _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
+      elif ((RC_SHOWN)); then
+        # the remote control quit
+        _tmux select-pane -t "${PICKER_PANE}" 2>/dev/null || true
       fi
       ;;
     "${CS_T_AGENTS}"|"claude agents"|*" · claude agents")
+      SHOWN=""
+      ;;
+    "${CS_T_RC}")
       SHOWN=""
       ;;
     *)
@@ -1805,6 +1841,11 @@ cs_follow() {
       fi
       ;;
   esac
+  # The remote control's own title never reaches this pane: its tmux server
+  # keeps it. The marker stays for as long as it is shown.
+  RC_SHOWN=0
+  [[ "${CLIENT_TITLE}" == "${CS_T_RC}" ]] && RC_SHOWN=1
+  [[ "${prev_rc}" != "${RC_SHOWN}" ]] && DIRTY=1
   if [[ "${prev}" != "${SHOWN}" ]]; then
     # once more as it stops being shown, so a turn that ended in the last second
     # the user was looking is not flagged
@@ -1841,6 +1882,119 @@ cs_tick() {
     fi
   fi
   cs_rescan
+}
+
+# ── Remote Control ────────────────────────────────
+# A project's `claude remote-control` runs in a tmux server of its own, named
+# after the project as its view is (csr-…), so it outlives every view: detach,
+# reload, Shutdown, --reset. The client pane shows it by attaching to that
+# server. Whenever it ends it starts again by itself, after a wait, and Ctrl+C
+# in that wait stops it.
+
+# What runs in its pane. Every end starts it again, Ctrl+C in it too, after a
+# wait that doubles from 10 s to 5 min while it keeps ending within a minute,
+# and is back at 10 s after one that ran longer. It takes two Ctrl+C to stop
+# it, quick or with the wait between. It reads its keys raw and can take both
+# while it shuts down, so its server counts them (@csa_rc_cc, a binding that
+# passes the key on). One in the wait reaches this shell as a signal. While it
+# waits, the server option @csa_rc_down says so. CS_RC_WAIT, for the tests,
+# sets the 10 s.
+read -r -d '' CS_RC_LOOP <<'LOOP' || true
+base=${CS_RC_WAIT:-10}
+[[ "${base}" =~ ^[1-9][0-9]{0,2}$ ]] || base=10
+wait=${base}
+while :; do
+  tmux set -g @csa_rc_cc 0
+  started=${SECONDS}
+  claude remote-control --no-create-session-in-dir
+  status=$?
+  # One that died raw would leave the wait's Ctrl+C a plain key.
+  stty sane 2>/dev/null
+  cc=$(tmux show -gv @csa_rc_cc 2>/dev/null)
+  [[ "${cc}" =~ ^[0-9]+$ ]] && ((cc >= 2)) && exit 0
+  # Till it runs again, Ctrl+C stops it. A tmux client that is running when it
+  # comes takes it and exits 0: the trap still ends the loop.
+  trap 'exit 130' INT
+  ((SECONDS - started >= 6 * base)) && wait=${base}
+  tmux set -g @csa_rc_down 1
+  echo
+  echo "remote control ended (status ${status}). Ctrl+C leaves it stopped."
+  # one short line, redrawn: a long one would wrap in a narrow pane
+  for ((left = wait; left > 0; left--)); do
+    printf '\rstarting again in %s s\e[K' "${left}"
+    sleep 1
+  done
+  echo
+  tmux set -gu @csa_rc_down
+  trap - INT
+  wait=$((wait * 2 > 300 ? 300 : wait * 2))
+done
+LOOP
+
+# Find every project with a remote control, by the servers' sockets, as
+# Shutdown finds the views: RC_PATHS. The ones waiting to start again are in
+# RC_DOWN too. A socket outlives its server: asking it fails, and it is skipped.
+cs_rc_refresh() {
+  RC_PATHS=()
+  RC_DOWN=()
+  local sock name out path
+  for sock in "${TMUX_TMPDIR:-/tmp}/tmux-${UID}"/csr-*; do
+    [[ -S "${sock}" ]] || continue
+    name="${sock##*/}"
+    out=$(TMUX_SERVER="${name}" _tmux display-message -p -t rc '#{?@csa_rc_down,1,0}#{@csa_rc_path}' 2>/dev/null) || continue
+    [[ "${out}" == [01]/* ]] || continue
+    path="${out#?}"
+    # only the server that path's name points to
+    [[ "$(cs_server_name "${path}" csr)" == "${name}" ]] || continue
+    RC_PATHS["${path}"]=1
+    [[ "${out}" == 1* ]] && RC_DOWN["${path}"]=1
+  done
+}
+
+# Show this project's remote control in the client pane. $1 = start: start it
+# first when it does not run, and at once when it waits to start again;
+# anything else shows it only when there is one.
+cs_open_rc() {
+  local srv st
+  srv=$(cs_server_name "${PWD}" csr)
+  st=$(TMUX_SERVER="${srv}" _tmux display-message -p -t rc '#{?@csa_rc_down,down,run}' 2>/dev/null) || st=""
+  if [[ "${st}" == "run" || ( "${st}" == "down" && "$1" != "start" ) ]]; then
+    ((RC_SHOWN)) && return 0
+  elif [[ "$1" == "start" ]]; then
+    # It starts without the picker's variables: a remote session that runs this
+    # script would take itself for this picker. The command is several arguments,
+    # so tmux runs it without the user's shell, whatever that is. One that waits
+    # is started again in its own server, which already has all that.
+    if ! (
+      unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
+      TMUX_SERVER="${srv}"
+      if [[ "${st}" == "down" ]]; then
+        _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
+      else
+        _tmux -f /dev/null new-session -d -s rc -c "${PWD}" bash -c "${CS_RC_LOOP}" \; \
+          set -g @csa_rc_path "${PWD}" \; \
+          set -g prefix None \; set -g prefix2 None \; set -g status off \; set -s escape-time 0 \; \
+          bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
+      fi
+    ) 2>/dev/null; then
+      FOOTER_MSG="remote control did not start"
+      return 1
+    fi
+    RC_PATHS["${PWD}"]=1
+    RC_DOWN["${PWD}"]=""
+    # one that waited was started again in the pane already shown
+    [[ "${st}" == "down" ]] && ((RC_SHOWN)) && return 0
+  else
+    return 1
+  fi
+  [[ -n "${SHOWN}" ]] && cs_mark_seen "${SHOWN}"
+  cs_set_displayed ""
+  SHOWN=""
+  cs_client_respawn "${CS_T_RC}" "${STATE_DIR}/client.sh rc" || { cs_client_ensure; return 1; }
+  RC_SHOWN=1
+  # No session is attached any more: the terminal leaves the window. Only the
+  # remote control redraws.
+  cs_term_park_shown
 }
 
 # ── Terminal Panes ────────────────────────────────
@@ -2966,6 +3120,9 @@ cs_picker_render() {
   ((max_name < 5)) && max_name=5
 
   cs_compute_jump_slots
+  # what is shown, while the client pane has the focus: points at it
+  local focus_mark="< "
+  [[ "${PICKER_SIDE}" == "left" ]] && focus_mark="> "
   local i
   for ((i = SCROLL; i < SCROLL + avail && i < n; i++)); do
     local line=$((i - SCROLL + 2))
@@ -3013,11 +3170,7 @@ cs_picker_render() {
           *) line_color="${CS_CLR_RUNNING}" ;;
         esac
         if [[ "${look}" == "active" && "${picker_focused}" == "0" ]]; then
-          if [[ "${PICKER_SIDE}" == "left" ]]; then
-            line_prefix="> "
-          else
-            line_prefix="< "
-          fi
+          line_prefix="${focus_mark}"
         fi
         if ((!SHOW_INDEX)); then
           # a session is indented under its project. With show_index on, its
@@ -3045,6 +3198,11 @@ cs_picker_render() {
         line_color="${CS_CLR_RUNNING}" ; show_age=0
         # this project's row stands out: it is where a prefix key acts
         [[ "${ENTRIES_PATH[${i}]}" == "${PWD}" ]] && line_color="${CS_CLR_BOLD}"
+        # its remote control is what the client pane shows
+        if ((RC_SHOWN)) && [[ "${ENTRIES_PATH[${i}]}" == "${PWD}" ]]; then
+          line_color="${CS_CLR_ACTIVE}"
+          [[ "${picker_focused}" == "0" ]] && line_prefix="${focus_mark}"
+        fi
         ;;
     esac
 
@@ -3055,10 +3213,21 @@ cs_picker_render() {
     fi
 
     # Truncate name
+    local rc_down=""
     if [[ "${entry_type}" == "project" ]]; then
       name_width=$((name_width - 2))
+      # a project whose remote control runs: a mark after its name
+      local rc_mark=""
+      [[ -n "${RC_PATHS[${ENTRIES_PATH[${i}]}]:-}" ]] && rc_mark=" ⇄"
+      [[ -n "${RC_DOWN[${ENTRIES_PATH[${i}]}]:-}" ]] && rc_down=1
+      name_width=$((name_width - ${#rc_mark}))
       if ((${#name} > name_width)); then
         name="...${name: -$((name_width - 3))}"
+      fi
+      # printf pads by bytes: the mark is two columns in four of them
+      if [[ -n "${rc_mark}" ]]; then
+        name+="${rc_mark}"
+        name_width=$((name_width + 4))
       fi
     elif ((${#name} > name_width)); then
       name="${name:0:$((name_width - 3))}..."
@@ -3081,6 +3250,14 @@ cs_picker_render() {
     fi
     local idx_color="${CS_CLR_CHROME}"
     [[ -n "${sel_bg}" ]] || ((marked)) && idx_color="${line_color}"
+    # one that waits to start again: the mark in the bell colour, then the row's own
+    if [[ -n "${rc_down}" ]]; then
+      local rc_bell
+      printf -v rc_bell '%b⇄\e[0m%b%b' "${CS_CLR_BELL}" "${sel_bg}" "${line_color}"
+      name="${name%⇄}${rc_bell}"
+      # printf pads by bytes, and the escapes are bytes that take no column
+      name_width=$((name_width + ${#rc_bell} - 1))
+    fi
     if ((show_age)); then
       printf '%s%b%s\e[0m%b%b%s%-*.*s%4s' "${indent_str}" "${idx_color}" "${idx_prefix}" "${sel_bg}" "${line_color}" "${line_prefix}" "${name_width}" "${name_width}" "${name}" "${age}"
     else
@@ -3119,6 +3296,8 @@ cs_picker_render() {
     if [[ "${selected_type}" == "remote" || "${selected_type}" == "project" ]] \
        && [[ "${ENTRIES_PATH[${SELECTED}]}" != "${PWD}" ]]; then
       cs_print_centered "${footer_line}" "Enter:switch" "${width}"
+    elif [[ "${selected_type}" == "project" && -n "${RC_PATHS[${PWD}]:-}" ]]; then
+      cs_print_centered "${footer_line}" "Enter:remote control" "${width}"
     else
       cs_print_centered "${footer_line}" ": menu  / search" "${width}"
     fi
@@ -3193,9 +3372,10 @@ cs_picker_loop() {
   cs_follow
   cs_rescan
   cs_sync_highlight_local
-  cs_consume_pending_load
-  # Nothing shown: give the picker the focus so the user can navigate at once
+  # Nothing shown: give the picker the focus so the user can navigate at once.
+  # What a hop asked for comes after, and puts the focus where it shows it.
   [[ -n "${SHOWN}" ]] || _tmux select-pane -t "${PICKER_PANE}"
+  cs_consume_pending_load
 
   cs_picker_render
 
@@ -3215,6 +3395,7 @@ cs_picker_loop() {
           S) MENU_ACTIVE=0; cs_confirm_below rm; DIRTY=1 ;;
           c) MENU_ACTIVE=0; cs_route_action new ;;
           v) MENU_ACTIVE=0; cs_route_action agents ;;
+          r) MENU_ACTIVE=0; cs_route_action rc ;;
           d) MENU_ACTIVE=0; cs_detach ;;
           s) MENU_ACTIVE=0; cs_confirm_shutdown; DIRTY=1 ;;
           *) MENU_ACTIVE=0; DIRTY=1 ;;
@@ -3307,6 +3488,7 @@ cs_picker_loop() {
           $'\x06') cs_prefix_end stop "Stop? y/N"; DIRTY=1 ;;
           $'\x14') cs_prefix_end rm "Remove (stops work)? y/N"; DIRTY=1 ;;
           $'\x10') cs_route_action agents 1 ;;
+          $'\x18') cs_route_action rc 1 ;;
           $'\x0e')
             _tmux select-pane -t "${PICKER_PANE}"
             stty echo 2>/dev/null || true
@@ -3433,6 +3615,14 @@ cs_sync_highlight_local() {
       return
     fi
   fi
+  # this project's remote control is shown: its row
+  if ((RC_SHOWN)); then
+    cs_find_entry_index "__proj_${PWD}__" idx
+    if [[ "${idx}" != "-1" ]]; then
+      SELECTED=${idx}
+      return
+    fi
+  fi
   local fallback=-1
   for ((i = 0; i < ${#ENTRIES_ID[@]}; i++)); do
     case "${ENTRIES_TYPE[${i}]}" in
@@ -3470,9 +3660,16 @@ cs_activate_selected() {
   case "${ENTRIES_TYPE[${SELECTED}]}" in
     local) cs_show_session "${ENTRIES_ID[${SELECTED}]}" ;;
     project)
-      # this project's own row: there is nowhere to hop
-      [[ "${ENTRIES_PATH[${SELECTED}]}" == "${PWD}" ]] && return 0
-      cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}"
+      # this project's own row: there is nowhere to hop. Its remote control is
+      # shown, when one runs.
+      if [[ "${ENTRIES_PATH[${SELECTED}]}" == "${PWD}" ]]; then
+        cs_open_rc show || true
+        return 0
+      fi
+      # another project's: hop there, and show its remote control when one runs
+      local act=""
+      [[ -n "${RC_PATHS[${ENTRIES_PATH[${SELECTED}]}]:-}" ]] && act="rc-show"
+      cs_switch_to_project "${ENTRIES_PATH[${SELECTED}]}" "${act}"
       cs_sync_highlight_local
       ;;
     remote)
@@ -3491,7 +3688,7 @@ cs_detach() {
 
 # Hop to another project's view. The launcher reads switch_target once this
 # client has detached: the project path, then what to do there, if anything:
-# the session to show, or `new` or `agents`.
+# the session to show, or `new`, `agents`, `rc` or `rc-show`.
 # pending_load is not written here. The launcher writes it after it has
 # initialized the target's state, because that wipes the state dir of a server
 # that is not running, which is the normal case for another project.
@@ -3502,7 +3699,8 @@ cs_switch_to_project() {
   cs_detach
 }
 
-# New session or agent view ($1 = new | agents) in this project.
+# New session, agent view or remote control ($1 = new | agents | rc | rc-show)
+# in this project.
 cs_run_action() {
   case "$1" in
     new)
@@ -3510,12 +3708,16 @@ cs_run_action() {
       cs_select_shown
       ;;
     agents) cs_open_agents ;;
+    rc) cs_open_rc start && cs_focus_session; cs_select_shown ;;
+    # Enter on this project's row in another picker: only when it runs
+    rc-show) cs_open_rc show && cs_focus_session; cs_select_shown ;;
   esac
   DIRTY=1
 }
 
-# New session or agent view for the project under the cursor: here when that is
-# this project, else by hopping there, where that project's picker runs it.
+# New session, agent view or remote control for the project under the cursor:
+# here when that is this project, else by hopping there, where that project's
+# picker runs it.
 # $2 = 1 for a prefix key. Pressed while the picker is not focused, it means
 # this project, wherever the cursor was left.
 cs_route_action() {
@@ -3756,6 +3958,7 @@ cs_install_keybindings() {
   cs_bind close x send-keys -t "${PICKER_PANE}" $'\x06'
   cs_bind remove D send-keys -t "${PICKER_PANE}" $'\x14'
   cs_bind agents v send-keys -t "${PICKER_PANE}" $'\x10'
+  cs_bind remote_control r send-keys -t "${PICKER_PANE}" $'\x18'
 
   # Terminal
   cs_bind terminal '`' send-keys -t "${PICKER_PANE}" '`'

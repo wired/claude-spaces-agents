@@ -45,7 +45,7 @@ not a stable interface" and recommend `claude agents --json`.
 | `claude stop <id>` | Stop; the row and conversation are kept. An idle session stays `done`, without a process |
 | `claude rm <id>` | Remove the row and its worktree, when safe. Stops a working session at once, without asking |
 | `claude agents` | Agent view, for `/resume` |
-| `claude remote-control --no-create-session-in-dir` | A project's remote control (§ Remote control) |
+| `claude remote-control --no-create-session-in-dir --keep-environment` | A project's remote control (§ Remote control) |
 
 Fields of each `--json` entry:
 
@@ -580,8 +580,12 @@ after a wait. It takes two Ctrl+C to stop it, quick or with the wait between.
   of the project finds it by name. A reboot ends it.
 - **Started** with `-f /dev/null` (no user tmux.conf), `prefix` and `prefix2` off, no status
   bar, `escape-time 0`, the binding that counts Ctrl+C (below), from the project root, and the
-  server option `@csa_rc_path` set to the project path. It runs `claude remote-control --no-create-session-in-dir`: no session of its
-  own at start; claude.ai and the app start them. It runs it in a loop (below), given to tmux
+  server option `@csa_rc_path` set to the project path. It runs `claude remote-control
+  --no-create-session-in-dir --keep-environment`: no session of its own at start; claude.ai and
+  the app start them. Every run registers with the environment the run before it kept for the
+  folder, so the sessions it served answer again when it starts again after a restart, or after
+  a reboot once `:r` starts it, within about four hours of its end (Claude's limit, from its
+  docs; not measured) (§ Verified). It runs it in a loop (below), given to tmux
   as several arguments (`bash -c …`), so it runs without the user's shell, whatever that is.
 - **Without the picker's variables.** The picker runs with `CS_PICKER=1` and `CS_STATE_DIR`,
   and a tmux server takes the environment of the process that starts it. A remote session that
@@ -603,9 +607,9 @@ after a wait. It takes two Ctrl+C to stop it, quick or with the wait between.
   it leaves claude's last lines on screen, then
   `remote control ended (status N). Ctrl+C leaves it stopped.`, then a short line redrawn each
   second, `starting again in 10 s` (a long one would wrap in a narrow pane and leave a copy at
-  every redraw), and then runs it again. Claude archives its sessions whenever Ctrl+C ends it
-  (`--no-create-session-in-dir`), the first Ctrl+C too, which it is started again after;
-  claude.ai/code unarchives them.
+  every redraw), and then runs it again. Ctrl+C neither archives its sessions nor removes its
+  environment (`--keep-environment`): the next run serves them again. Stopped for good, they
+  stay listed on claude.ai, and answer again once `:r` starts it within those four hours.
 - **Two Ctrl+C stop it.** claude reads its keys raw: Ctrl+C reaches it as a key, never as a
   signal to the loop's shell, and while it shuts down it can take a second one too, or leave it
   queued for the next run. So its tmux server counts them: a root binding,
@@ -748,8 +752,9 @@ the same moment cannot get the same.
   tools can run on the same project. The prefix must never start with `cs-`: claude-spaces finds
   its own servers by globbing sockets named `cs-*`, and would take these for its own.
 - Preflight runs only when the launcher is about to create a server, not on a re-attach, and
-  after the export in § Environment: `claude --version` is at least 2.1.325, the only version
-  tested, and `claude agents --json` exits 0. Otherwise print Claude's own message and exit.
+  after the export in § Environment: `claude --version` is at least 2.1.345, the first version
+  tried whose remote control has `--keep-environment` (§ Remote control), and `claude agents
+  --json` exits 0. Otherwise print Claude's own message and exit.
 - Compatibility gate: a constant in the script is stamped into `compat_version` at launch,
   exactly when there is no live picker, so only by the launch that is about to build the
   topology. A picker that finds a different value writes `restart_required` and kills the server,
@@ -884,6 +889,9 @@ roughly 15% of a core per picker.
   and the screen shows only `Pane is dead`.
 - **A socket as proof of a server.** tmux leaves the socket of a server that ended. Ask the
   server.
+- **`--keep-environment` on the remote control.** It is not in `--help`. Without it every start
+  registers a new environment, and the sessions of the last one never answer again. Claude
+  2.1.332 refuses it: `Error: Unknown argument: --keep-environment`.
 
 ## Dropped from claude-spaces
 
@@ -970,6 +978,7 @@ Checked on Claude Code 2.1.325, with throwaway background sessions in an isolate
 | mosh | Checked on mosh 1.4.0 with tmux 3.7c, by recording what mosh-client writes. Dropped: SGR 2 (dim), and OSC 12 and 112 (cursor colour). tmux does not ask a mosh client for extended keys, and mosh drops the request when it is sent directly. Passed: the other attributes, 256 colours, cursor movement, `?25h` and `?25l`, focus events. On an 8-colour terminal tmux sends grey 245 as white, the 237 selection bar as black, and dim as dim. |
 | `claude remote-control` (2.1.332) | Run without the flag, from an untrusted scratch directory, in a tmux server of its own, shown through a nested `tmux attach` in a pane of another server. Its trust prompt worked through the nested client. Its keys arrived (space showed and hid the QR code). It redrew at a new size. The outer pane's title stayed the marker. With the outer server killed it kept running, and a new server's attach showed the same environment and session. Ctrl+C on an idle one: exit 0, its session's process gone, its server ended, the nested client exit 0. Its sessions are `kind: interactive` in `--json`, children of its process, and not in agent view. |
 | `claude remote-control`, from its code (2.1.332) | Keys are read raw: `if(C===3\|\|C===4){process.emit("SIGINT");return}`. SIGINT, SIGTERM and SIGHUP abort it, and it exits with `process.exit(ce?yQl:0)`, `ce=!nn.signal.aborted&&lt!=="single-session"`, `yQl=4`: 0 when asked to stop, 4 when it ended by itself. |
+| `claude remote-control --no-create-session-in-dir --keep-environment` (2.1.345) | Not in `--help`; its message says it needs `--no-create-session-in-dir`. 2.1.332 refuses it: `Unknown argument`. A run keeps the folder's environment in `bridge-pointer.host.json`, in the folder's directory under `~/.claude/projects/` (its path with every character but a letter or digit made `-`), written at start, every hour and at Ctrl+C. The next run logs `Found prior environment … requesting reuse on registration` and registers with it, also 4 s after the last one ended. Ctrl+C logs `Skipping archive+deregister to allow resume`. Without the flag every start registered a new environment, and after a reboot the sessions of the old one got no answer. A run with the flag and `--spawn=worktree`, given a hand-written pointer to that old environment, registered with it, and the sessions messaged since answered again, each in its own worktree. `--forget-environment` deletes the environment. Its warning says it replaces one it finds too old, and that earlier sessions then won't reconnect; not seen. |
 | tmux 3.8 | A socket file outlives its server. `remain-on-exit failed` keeps a failed pane but pushes its output into the history. A command given as several arguments runs without `default-shell`. |
 
 Not verified:
@@ -988,10 +997,14 @@ Not verified:
   never got a prompt was found in that state, with no reboot since it started. Stopping one at
   work was not tried. If such a session stayed `working`, the picker would take it for open:
   `:X` would say so, its terminal would stay, and `:S` would leave it alone.
-- **Older versions.** Only 2.1.325 was tested, so that is the preflight minimum.
-- **`claude remote-control --no-create-session-in-dir`.** The run above was without the flag:
-  its screen with no session, and sessions started from claude.ai, were not seen. Nor were
-  Ctrl+C while a session is at work, a failure such as no login, and worktree mode.
+- **Older versions.** All but the remote control was tested on 2.1.325. 2.1.332 refuses
+  `--keep-environment`, and the versions between it and 2.1.345 were not tried, so 2.1.345 is
+  the preflight minimum.
+- **`claude remote-control --no-create-session-in-dir --keep-environment`.** Not seen: Ctrl+C
+  while a session is at work, a failure such as no login, a run that ends by itself (an expired
+  session, a network outage it gave up on), the limit past which Claude replaces the kept
+  environment, and a reboot with a pointer the loop's own run left (the one seen was written by
+  hand).
 
 ## Open questions
 

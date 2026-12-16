@@ -104,7 +104,11 @@ end_process() {
 }
 case "${1:-}" in
   --version)
-    echo "2.1.325 (Claude Code)"
+    if [[ -f "${D}/version" ]]; then
+      cat "${D}/version"
+    else
+      echo "2.1.345 (Claude Code)"
+    fi
     ;;
   agents)
     if [[ "${2:-}" == "--json" ]]; then
@@ -4042,8 +4046,14 @@ test_version_check() {
 
 test_preflight_claude() {
   cs_preflight_claude > /dev/null || { fail "preflight failed against the fake"; return 1; }
-  touch "${FAKE_CLAUDE_DIR}/fail"
   local out
+  echo "2.1.344 (Claude Code)" > "${FAKE_CLAUDE_DIR}/version"
+  if out=$(cs_preflight_claude); then
+    fail "preflight passed a Claude whose remote control has no --keep-environment"
+    return 1
+  fi
+  rm -f "${FAKE_CLAUDE_DIR}/version"
+  touch "${FAKE_CLAUDE_DIR}/fail"
   if out=$(cs_preflight_claude); then
     fail "preflight passed although the list cannot be read"
     return 1
@@ -4647,7 +4657,7 @@ test_rc_start_and_show() {
   cs_route_action rc
   wait_for "${FAKE_CLAUDE_DIR}/rc.log" || { fail "remote control never ran"; return 1; }
   assert_eq "how and where it ran" "$(cut -d'|' -f1,2 "${FAKE_CLAUDE_DIR}/rc.log")" \
-    "--no-create-session-in-dir|${PWD}" || return 1
+    "--no-create-session-in-dir --keep-environment|${PWD}" || return 1
   assert_eq "client title" "$(client_title)" "${CS_T_RC}" || return 1
   wait_client_text "Remote Control · Connected" || { fail "the client pane does not show it"; return 1; }
   look

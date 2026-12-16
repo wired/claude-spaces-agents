@@ -29,8 +29,8 @@ terminal per session. Closing the view stops no session.
 ## Status
 
 A prototype. It depends on agent view, which is a research preview in Claude Code, so Claude's
-side of it may change. It has been run against Claude Code 2.1.325 only, and refuses to start
-on anything older.
+side of it may change. It has been run against Claude Code 2.1.325 and 2.1.345, and refuses to
+start on anything older than 2.1.345, whose remote control has a flag it needs.
 
 This is a hobby project and Claude wrote most of the code. Try it before trusting it with work
 that matters.
@@ -42,8 +42,9 @@ What it does to your sessions:
 - Stop and Remove run `claude stop` and `claude rm`, after asking.
 - A session you started from the picker and never typed into is removed when you move on to
   another one.
-- Remote control (`:r`) runs `claude remote-control --no-create-session-in-dir` in the project,
-  which makes the project reachable from claude.ai and the Claude app until you quit it.
+- Remote control (`:r`) runs `claude remote-control --no-create-session-in-dir
+  --keep-environment` in the project, which makes the project reachable from claude.ai and the
+  Claude app until you quit it.
 
 ## Install
 
@@ -53,7 +54,7 @@ PREFIX=~/.local make install    # ~/.local/bin
 make dev                        # symlink this checkout into ~/.local/bin
 ```
 
-Requires bash 4.4+, tmux 3.0+, jq, and Claude Code 2.1.325 or newer.
+Requires bash 4.4+, tmux 3.0+, jq, and Claude Code 2.1.345 or newer.
 
 ## Quick start
 
@@ -109,8 +110,9 @@ doubles, up to 5 minutes, while it keeps ending within a minute. Meanwhile its p
 in the bell colour, `Enter` on the row shows it, and `:r` starts it at once.
 
 So it takes two Ctrl+C to stop it, quick or with the countdown between. Nothing starts it again
-then until you press `:r`. It runs with `--no-create-session-in-dir`, so its sessions are
-archived whenever Ctrl+C ends it, the first one too; claude.ai/code can unarchive them.
+then until you press `:r`. It runs with `--keep-environment`, so Ctrl+C does not archive its
+sessions: when it starts again within about four hours, after a restart, or after a reboot
+once you press `:r`, they answer again.
 
 ## Configuration
 

@@ -372,7 +372,10 @@ cs_preflight() {
 # Every claude call goes through here. It gets no stdin, so nothing can turn
 # interactive inside the picker: with a terminal, `claude --bg` shows a trust dialog.
 cs_claude() {
-  claude "$@" < /dev/null
+  (
+    unset CS_PICKER CS_STATE_DIR
+    claude "$@" < /dev/null
+  )
 }
 
 # True when dotted version $1 is at least $2.

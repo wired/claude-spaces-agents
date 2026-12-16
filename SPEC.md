@@ -109,6 +109,9 @@ claude-spaces-agents exports `CLAUDE_CODE_DISABLE_AGENT_VIEW=0` at the top of th
 preflight. The launcher, the picker, the tmux server it starts and every pane inherit it, even
 when the tool was started from a shell that had `1`.
 
+The picker's own `CS_PICKER` and `CS_STATE_DIR` never reach Claude: every `claude` call from the
+picker runs without them, and so does the remote control (§ Things that are easy to break).
+
 Companion change in claude-spaces (not part of this tool): set `=1` on the two commands that launch
 Claude, so `←` and `/background` cannot move a session out from under its pane. It must be set on
 those commands only, never in the claude-spaces server environment.
@@ -878,6 +881,10 @@ roughly 15% of a core per picker.
 - **The picker's variables in the remote control.** A tmux server takes the environment of the
   process that starts it. Started with `CS_PICKER` and `CS_STATE_DIR`, every remote session
   would carry them.
+- **The picker's variables in Claude.** Every `claude` call from the picker runs without
+  `CS_PICKER` and `CS_STATE_DIR`. `claude --bg` can start Claude's supervisor, and every
+  background session it starts, in any project, gets its environment: one that ran this script
+  would take itself for this picker.
 - **The remote control's command as one string.** tmux runs a single string with the user's
   shell, which may not be a POSIX one. Several arguments run without a shell.
 - **A trap for the remote control's Ctrl+C.** It reads its keys raw: the key never becomes a
@@ -913,7 +920,7 @@ to the entrypoint marker. The servers of a test run are in a socket directory of
 - `attach <id>` records every SIGWINCH to a file and sleeps. Like the real one on a session that
   is not in a tool call, it sets no title. Tests set the pane title themselves to simulate agent
   view, a session opened from it, and a session's own title.
-- `--bg`, `stop` and `rm` edit the fixture.
+- `--bg`, `stop` and `rm` edit the fixture. `--bg` also records the picker's variables.
 - `remote-control` records its arguments, directory and the picker's variables. It reads its
   keys raw, as the real one does, and exits 0 on Ctrl+C (byte 3). Or it ends by itself at once,
   with a message and status 3, leaving the terminal raw.
@@ -963,6 +970,7 @@ Checked on Claude Code 2.1.325, with throwaway background sessions in an isolate
 | Check | Result |
 |---|---|
 | `claude --bg` with no prompt | Works. Exit 0 in 0.4 s. The first line of stdout is `backgrounded · <id>`. The session is `blocked` with `status: idle`. Trust is inherited from a trusted parent directory. |
+| `claude --bg` with no supervisor running (2.1.345) | Starts one with the caller's environment: `claude daemon run --origin transient --spawned-by {"label":"claude --bg",…}`. The session it ran and the spare session hosts it keeps for the next one, in any project, carried the picker's `CS_PICKER` and `CS_STATE_DIR`. |
 | `respawn-pane -k` on an attached client, mid-turn | The session keeps working, in the same process. |
 | Size on attach | Attaching gives the session the client's size. The session keeps it while detached, and re-attaching at the same size changes nothing. A new session starts at 200x50. |
 | Switch latency | 180 to 220 ms from the respawn to the first paint. |

@@ -63,8 +63,8 @@ fi
 # The picker refuses to run against a server stamped with a different value and
 # restarts it instead of migrating. Stamped into ${STATE_DIR}/compat_version.
 CS_COMPAT_VERSION=1
-# The only Claude Code version this was verified against.
-CS_MIN_CLAUDE="2.1.325"
+# The oldest Claude Code this runs on: the remote control needs its --keep-environment.
+CS_MIN_CLAUDE="2.1.345"
 # Stand-in command for a pane that must stay alive. `sleep infinity` is GNU-only.
 CS_SLEEP_CMD='exec sleep 2147483647'
 
@@ -1906,7 +1906,7 @@ wait=${base}
 while :; do
   tmux set -g @csa_rc_cc 0
   started=${SECONDS}
-  claude remote-control --no-create-session-in-dir
+  claude remote-control --no-create-session-in-dir --keep-environment
   status=$?
   # One that died raw would leave the wait's Ctrl+C a plain key.
   stty sane 2>/dev/null

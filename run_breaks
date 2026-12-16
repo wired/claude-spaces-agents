@@ -1352,8 +1352,12 @@ load_breaks << 'BREAKS'
 # ── remote control ───────────────────────────────
 
 @@ it starts with a session of its own on claude.ai | test_rc_start_and_show
--   claude remote-control --no-create-session-in-dir
+-   claude remote-control --no-create-session-in-dir --keep-environment
 +   claude remote-control
+
+@@ every start gets a new environment, so a restart loses its sessions | test_rc_start_and_show
+-   claude remote-control --no-create-session-in-dir --keep-environment
++   claude remote-control --no-create-session-in-dir
 
 @@ showing it sets the welcome marker | test_rc_start_and_show
 -   cs_client_respawn "${CS_T_RC}" "${STATE_DIR}/client.sh rc" || { cs_client_ensure; return 1; }
@@ -1516,6 +1520,10 @@ load_breaks << 'BREAKS'
 
 @@ a newer minor version is taken for an older one | test_version_check
 -     ((x > y)) && return 0
+
+@@ a Claude without the remote control's --keep-environment passes the preflight | test_preflight_claude
+- CS_MIN_CLAUDE="2.1.345"
++ CS_MIN_CLAUDE="2.1.325"
 
 @@ the preflight does not try the session list | test_preflight_claude test_e2e_preflight_refuses
 -   if ! out=$(cs_claude agents --json 2>&1 >/dev/null); then

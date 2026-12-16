@@ -47,6 +47,8 @@ CS_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-spaces-agents"
 CS_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/claude-spaces-agents"
 CONFIG_FILE="${CS_CONFIG_DIR}/config"
 PROJECT_NAMES_FILE="${CS_DATA_DIR}/project_names"
+RC_RECORD_FILE="${CS_DATA_DIR}/remote_controls"
+CS_BOOT_ID_FILE="${CS_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 # seen/<id>: empty file whose mtime is when that session was last shown
 SEEN_DIR="${CS_DATA_DIR}/seen"
 # State root: under XDG_RUNTIME_DIR the parent is already per-user 0700. Under the
@@ -394,16 +396,21 @@ cs_version_ge() {
   return 0
 }
 
-# Run before a server is created: a Claude that cannot list background sessions
-# would leave the picker with nothing but an error.
-cs_preflight_claude() {
-  local ver out
+cs_claude_version_ok() {
+  local ver
   ver=$(cs_claude --version 2>/dev/null) || ver=""
   ver="${ver%% *}"
   if ! cs_version_ge "${ver}" "${CS_MIN_CLAUDE}"; then
     echo "ERROR: claude-spaces-agents needs Claude Code ${CS_MIN_CLAUDE} or newer (found '${ver:-unknown}')."
     return 1
   fi
+}
+
+# Run before a server is created: a Claude that cannot list background sessions
+# would leave the picker with nothing but an error.
+cs_preflight_claude() {
+  local out
+  cs_claude_version_ok || return 1
   if ! out=$(cs_claude agents --json 2>&1 >/dev/null); then
     echo "ERROR: 'claude agents --json' failed:"
     echo "  ${out%%$'\n'*}"
@@ -971,6 +978,7 @@ cs_compute_unseen() {
 cs_poll() {
   cs_agents_refresh "${1:-0}" || return 1
   cs_rc_refresh
+  cs_rc_record_sync
   cs_activity_refresh
   cs_seen_refresh "${1:-0}"
   ((${1:-0} == 2)) || cs_term_sweep
@@ -1954,6 +1962,115 @@ cs_rc_refresh() {
   done
 }
 
+cs_boot_id() {
+  BOOT_ID=""
+  if [[ -r "${CS_BOOT_ID_FILE}" ]]; then
+    read -r BOOT_ID < "${CS_BOOT_ID_FILE}" || BOOT_ID=""
+  else
+    local t
+    t=$(sysctl -n kern.boottime 2>/dev/null) || t=""
+    [[ "${t}" =~ sec\ =\ ([0-9]+) ]] && BOOT_ID="${BASH_REMATCH[1]}"
+  fi
+  [[ "${BOOT_ID}" =~ ^[A-Za-z0-9-]+$ ]] || BOOT_ID=""
+}
+
+cs_rc_record_write() {
+  if (($# == 0)); then
+    rm -f "${RC_RECORD_FILE}" 2>/dev/null
+    return 0
+  fi
+  mkdir -p "${RC_RECORD_FILE%/*}" 2>/dev/null
+  if { printf '%s\n' "$@" > "${RC_RECORD_FILE}.$$"; } 2>/dev/null; then
+    mv -f "${RC_RECORD_FILE}.$$" "${RC_RECORD_FILE}" 2>/dev/null
+  else
+    rm -f "${RC_RECORD_FILE}.$$" 2>/dev/null
+  fi
+}
+
+cs_rc_record_sync() {
+  cs_boot_id
+  [[ -n "${BOOT_ID}" ]] || return 0
+  local -A old=() new=()
+  local l b p line same=0
+  if [[ -f "${RC_RECORD_FILE}" ]]; then
+    while IFS= read -r l; do
+      b="${l%% *}"
+      p="${l#* }"
+      [[ -n "${p}" && "${p}" != "${l}" ]] || continue
+      old["${l}"]=1
+      [[ "${b}" == "${BOOT_ID}" || -n "${RC_PATHS[${p}]+x}" ]] && continue
+      new["${l}"]=1
+    done < "${RC_RECORD_FILE}"
+  fi
+  for p in "${!RC_PATHS[@]}"; do
+    [[ "${p}" == *$'\n'* ]] && continue
+    new["${BOOT_ID} ${p}"]=1
+  done
+  if ((${#old[@]} == ${#new[@]})); then
+    same=1
+    for line in "${!new[@]}"; do
+      [[ -n "${old[${line}]+x}" ]] || { same=0; break; }
+    done
+  fi
+  ((same)) && return 0
+  cs_rc_record_write "${!new[@]}"
+}
+
+cs_restore_remote_controls() {
+  cs_boot_id
+  [[ -n "${BOOT_ID}" && -f "${RC_RECORD_FILE}" ]] || return 0
+  cs_claude_version_ok || return 1
+  cs_rc_refresh
+  local l b p rc=0
+  local -A seen=()
+  local -a lines=()
+  while IFS= read -r l; do
+    b="${l%% *}"
+    p="${l#* }"
+    [[ -n "${p}" && "${p}" != "${l}" && -z "${seen[${p}]+x}" ]] || continue
+    seen["${p}"]=1
+    if [[ "${b}" != "${BOOT_ID}" ]]; then
+      if [[ ! -d "${p}" ]]; then
+        echo "${p}: gone, forgotten"
+        continue
+      fi
+      if [[ -z "${RC_PATHS[${p}]+x}" ]]; then
+        if cs_rc_start "${p}"; then
+          echo "${p}: remote control started"
+        else
+          echo "${p}: remote control did not start"
+          lines+=("${b} ${p}")
+          rc=1
+          continue
+        fi
+      fi
+    fi
+    lines+=("${BOOT_ID} ${p}")
+  done < "${RC_RECORD_FILE}"
+  cs_rc_record_write "${lines[@]}"
+  return "${rc}"
+}
+
+# Start project $1's remote control, or with $2 = down the one that waits. It
+# starts without the picker's variables: a remote session that runs this
+# script would take itself for this picker. The command is several arguments,
+# so tmux runs it without the user's shell, whatever that is. One that waits
+# is started again in its own server, which already has all that.
+cs_rc_start() {
+  (
+    unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
+    TMUX_SERVER=$(cs_server_name "$1" csr)
+    if [[ "${2:-}" == "down" ]]; then
+      _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "$1" bash -c "${CS_RC_LOOP}"
+    else
+      _tmux -f /dev/null new-session -d -s rc -c "$1" bash -c "${CS_RC_LOOP}" \; \
+        set -g @csa_rc_path "$1" \; \
+        set -g prefix None \; set -g prefix2 None \; set -g status off \; set -s escape-time 0 \; \
+        bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
+    fi
+  ) 2>/dev/null
+}
+
 # Show this project's remote control in the client pane. $1 = start: start it
 # first when it does not run, and at once when it waits to start again;
 # anything else shows it only when there is one.
@@ -1964,27 +2081,13 @@ cs_open_rc() {
   if [[ "${st}" == "run" || ( "${st}" == "down" && "$1" != "start" ) ]]; then
     ((RC_SHOWN)) && return 0
   elif [[ "$1" == "start" ]]; then
-    # It starts without the picker's variables: a remote session that runs this
-    # script would take itself for this picker. The command is several arguments,
-    # so tmux runs it without the user's shell, whatever that is. One that waits
-    # is started again in its own server, which already has all that.
-    if ! (
-      unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
-      TMUX_SERVER="${srv}"
-      if [[ "${st}" == "down" ]]; then
-        _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
-      else
-        _tmux -f /dev/null new-session -d -s rc -c "${PWD}" bash -c "${CS_RC_LOOP}" \; \
-          set -g @csa_rc_path "${PWD}" \; \
-          set -g prefix None \; set -g prefix2 None \; set -g status off \; set -s escape-time 0 \; \
-          bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
-      fi
-    ) 2>/dev/null; then
+    if ! cs_rc_start "${PWD}" "${st}"; then
       FOOTER_MSG="remote control did not start"
       return 1
     fi
     RC_PATHS["${PWD}"]=1
     RC_DOWN["${PWD}"]=""
+    cs_rc_record_sync
     # one that waited was started again in the pane already shown
     [[ "${st}" == "down" ]] && ((RC_SHOWN)) && return 0
   else
@@ -4109,6 +4212,8 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   echo "  claude-spaces-agents            Launch picker"
   echo "  claude-spaces-agents --reset    Close the view, clear its state (sessions keep running)"
   echo "  claude-spaces-agents --restart  Reset and relaunch"
+  echo "  claude-spaces-agents --restore-remote-controls"
+  echo "                                  After a reboot, start the remote controls that ran before it"
   echo "  claude-spaces-agents --help     Show this help"
   echo ""
   cs_help_text
@@ -4127,6 +4232,11 @@ if [[ "${1:-}" == "--restart" ]]; then
   cs_load_config
   cs_reset
   exec "${SCRIPT_PATH}"
+fi
+
+if [[ "${1:-}" == "--restore-remote-controls" ]]; then
+  cs_restore_remote_controls
+  exit $?
 fi
 
 if [[ "${CS_PICKER:-}" == "1" ]]; then

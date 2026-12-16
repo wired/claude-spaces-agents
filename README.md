@@ -114,6 +114,13 @@ then until you press `:r`. It runs with `--keep-environment`, so Ctrl+C does not
 sessions: when it starts again within about four hours, after a restart, or after a reboot
 once you press `:r`, they answer again.
 
+After a reboot, `claude-spaces-agents --restore-remote-controls` starts again every remote
+control that was running when the machine went down, but not one you stopped. It needs no
+terminal: run it at boot as your user, once the network is up. For example, a systemd unit
+with `Type=oneshot`, `Wants=network-online.target` and `After=network-online.target`, `User=`
+set to you, `Environment=PATH=` with the directory `claude` is in, and `KillMode=process`, so
+that the remote controls it starts outlive it.
+
 ## Configuration
 
 `~/.config/claude-spaces-agents/config`, created on first run with every key commented out. The

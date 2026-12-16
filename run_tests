@@ -792,6 +792,9 @@ cs_test_setup() {
   CS_DATA_DIR="${TEST_TMP}/data"
   CONFIG_FILE="${CS_CONFIG_DIR}/config"
   PROJECT_NAMES_FILE="${CS_DATA_DIR}/project_names"
+  RC_RECORD_FILE="${CS_DATA_DIR}/remote_controls"
+  CS_BOOT_ID_FILE="${TEST_TMP}/boot_id"
+  echo boot-1 > "${CS_BOOT_ID_FILE}"
   SEEN_DIR="${CS_DATA_DIR}/seen"
   STATE_DIR="${TEST_TMP}/state"
   CS_STATE_ROOT="${TEST_TMP}/state-root"
@@ -851,6 +854,8 @@ cs_test_reset() {
   rm -rf "${PWD}/.claude"
   echo '[]' > "${FAKE_CLAUDE_DIR}/list.json"
   rm -f "${STATE_DIR}/displayed" "${STATE_DIR}/new_session" "${STATE_DIR}/poll.err"
+  rm -f "${RC_RECORD_FILE}"
+  echo boot-1 > "${CS_BOOT_ID_FILE}"
   rm -f "${STATE_DIR}/switch_target" "${STATE_DIR}/pending_load"
   rm -f "${CS_STATE_ROOT}/agents.json"
   CACHE_READ=""
@@ -4685,6 +4690,81 @@ test_rc_env_clean() {
   assert_eq "CS_PICKER and CS_STATE_DIR" "$(cut -d'|' -f3,4 "${FAKE_CLAUDE_DIR}/rc.log")" "|"
 }
 
+test_rc_record() {
+  printf '%s\n' "boot-0 ${TEST_TMP}/elsewhere" "boot-0 ${PWD}" > "${RC_RECORD_FILE}"
+  cs_route_action rc
+  wait_for "${FAKE_CLAUDE_DIR}/rc.pid" || { fail "remote control never ran"; return 1; }
+  assert_eq "recorded when :r starts it" "$(sort "${RC_RECORD_FILE}")" \
+    "$(printf '%s\n' "boot-0 ${TEST_TMP}/elsewhere" "boot-1 ${PWD}" | sort)" || return 1
+  echo "boot-1 ${TEST_TMP}/stopped" >> "${RC_RECORD_FILE}"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  assert_eq "record" "$(sort "${RC_RECORD_FILE}")" \
+    "$(printf '%s\n' "boot-0 ${TEST_TMP}/elsewhere" "boot-1 ${PWD}" | sort)"
+}
+
+test_rc_restore_failed_start() {
+  fake_rc_server "${TEST_TMP}/elsewhere" "" "${PWD}"
+  echo "boot-0 ${PWD}" > "${RC_RECORD_FILE}"
+  if cs_restore_remote_controls > /dev/null; then
+    fail "a remote control that did not start was not reported"
+    return 1
+  fi
+  assert_eq "kept for another try" "$(cat "${RC_RECORD_FILE}")" "boot-0 ${PWD}"
+}
+
+test_rc_record_unwritable() {
+  echo "boot-1 ${TEST_TMP}/stopped" > "${RC_RECORD_FILE}"
+  chmod 500 "${CS_DATA_DIR}"
+  if [[ -w "${CS_DATA_DIR}" ]]; then
+    chmod 700 "${CS_DATA_DIR}"
+    fail "the data dir is still writable (run as root?)"
+    return 1
+  fi
+  cs_poll 1 > /dev/null 2> "${TEST_TMP}/poll.stderr"
+  cs_poll 1 > /dev/null 2>> "${TEST_TMP}/poll.stderr"
+  chmod 700 "${CS_DATA_DIR}"
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/poll.stderr")" ""
+}
+
+test_rc_restore() {
+  printf '%s\n' "boot-0 ${PWD}" "boot-0 ${TEST_TMP}/nowhere" "boot-1 ${TEST_TMP}" > "${RC_RECORD_FILE}"
+  cs_restore_remote_controls > /dev/null || { fail "restore failed"; return 1; }
+  wait_for "${FAKE_CLAUDE_DIR}/rc.pid" || { fail "remote control never ran"; return 1; }
+  assert_eq "how and where it ran" "$(cut -d'|' -f1,2 "${FAKE_CLAUDE_DIR}/rc.log")" \
+    "--no-create-session-in-dir --keep-environment|${PWD}" || return 1
+  assert_eq "the project it is for" \
+    "$(TMUX_SERVER="$(rc_server)" _tmux display-message -p -t rc '#{@csa_rc_path}')" "${PWD}" || return 1
+  assert_eq "record" "$(sort "${RC_RECORD_FILE}")" \
+    "$(printf '%s\n' "boot-1 ${PWD}" "boot-1 ${TEST_TMP}" | sort)" || return 1
+  echo "boot-0 ${PWD}" > "${RC_RECORD_FILE}"
+  cs_restore_remote_controls > /dev/null || { fail "second restore failed"; return 1; }
+  sleep 0.5
+  assert_eq "started once" "$(wc -l < "${FAKE_CLAUDE_DIR}/rc.log" | tr -d ' ')" "1"
+}
+
+test_rc_restore_claude_floor() {
+  echo "boot-0 ${PWD}" > "${RC_RECORD_FILE}"
+  echo "2.1.344 (Claude Code)" > "${FAKE_CLAUDE_DIR}/version"
+  if cs_restore_remote_controls > /dev/null; then
+    fail "restored with a Claude whose remote control has no --keep-environment"
+    return 1
+  fi
+  sleep 0.5
+  [[ ! -f "${FAKE_CLAUDE_DIR}/rc.log" ]] || { fail "a remote control was started"; return 1; }
+  assert_eq "record kept" "$(cat "${RC_RECORD_FILE}")" "boot-0 ${PWD}"
+}
+
+test_rc_restore_entrypoint() {
+  local xdg="${TEST_TMP}/xdg" out
+  mkdir -p "${xdg}/claude-spaces-agents"
+  echo "boot-0 ${PWD}" > "${xdg}/claude-spaces-agents/remote_controls"
+  out=$(cd / && XDG_DATA_HOME="${xdg}" CS_BOOT_ID_FILE="${CS_BOOT_ID_FILE}" \
+    "${SCRIPT_UNDER_TEST}" --restore-remote-controls < /dev/null 2>&1) || { fail "it failed: ${out}"; return 1; }
+  wait_for "${FAKE_CLAUDE_DIR}/rc.pid" || { fail "remote control never ran: ${out}"; return 1; }
+  assert_eq "where it ran" "$(cut -d'|' -f2 "${FAKE_CLAUDE_DIR}/rc.log")" "${PWD}" || return 1
+  assert_eq "record" "$(cat "${xdg}/claude-spaces-agents/remote_controls")" "boot-1 ${PWD}"
+}
+
 # While it runs, :r and Enter on this project's row only show it. Switching to a
 # session leaves it running.
 test_rc_shown_again() {
@@ -5034,6 +5114,12 @@ main() {
 
   run_test "rc start and show"              test_rc_start_and_show
   run_test "rc env clean"                   test_rc_env_clean
+  run_test "rc record"                      test_rc_record
+  run_test "rc record unwritable"           test_rc_record_unwritable
+  run_test "rc restore"                     test_rc_restore
+  run_test "rc restore claude floor"        test_rc_restore_claude_floor
+  run_test "rc restore failed start"        test_rc_restore_failed_start
+  run_test "rc restore entrypoint"          test_rc_restore_entrypoint
   run_test "rc shown again"                 test_rc_shown_again
   run_test "rc quit to welcome"             test_rc_quit_to_welcome
   run_test "rc restarts"                    test_rc_restarts

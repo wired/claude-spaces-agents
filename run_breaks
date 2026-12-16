@@ -473,6 +473,9 @@ load_breaks << 'BREAKS'
 -     FOOTER_MSG="${first:-claude --bg failed}"
 +     FOOTER_MSG=""
 
+@@ Claude's supervisor and every session it starts get the picker's variables | test_bg_env_clean
+-     unset CS_PICKER CS_STATE_DIR
+
 @@ an untrusted directory does not open agent view | test_new_session_untrusted_opens_agents
 -     if [[ "${out,,}" == *"not trusted"* ]]; then
 -       cs_open_agents && FOOTER_MSG=""

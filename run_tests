@@ -87,6 +87,7 @@ load_functions() {
 #   attach.log     one line per `attach <id>` / `agents`
 #   attach.pid     pid of the last fake client
 #   cmd.log        one line per --bg / stop / rm
+#   bg_env         CS_PICKER|CS_STATE_DIR of the last --bg
 #   winch.<id>     one line per SIGWINCH a fake client received
 #   rc.log         one line per `remote-control`: args|cwd|CS_PICKER|CS_STATE_DIR
 #   rc.pid         pid of the last fake remote control
@@ -156,6 +157,7 @@ case "${1:-}" in
     ;;
   --bg)
     echo "bg $*" >> "${D}/cmd.log"
+    echo "${CS_PICKER:-}|${CS_STATE_DIR:-}" > "${D}/bg_env"
     if [[ -f "${D}/untrusted" ]]; then
       echo "Workspace not trusted: open this directory in Claude Code once." >&2
       exit 1
@@ -1731,6 +1733,11 @@ test_new_session_untrusted_opens_agents() {
   assert_eq "no agent view: result" "${rc}" "1" || return 1
   [[ "${FOOTER_MSG}" == "Workspace not trusted"* ]] || { fail "no agent view: footer: '${FOOTER_MSG}'"; return 1; }
   assert_eq "no agent view: client title" "$(client_title)" "${CS_T_WELCOME}"
+}
+
+test_bg_env_clean() {
+  CS_PICKER=1 CS_STATE_DIR="${STATE_DIR}" cs_new_session || { fail "cs_new_session failed: ${FOOTER_MSG}"; return 1; }
+  assert_eq "CS_PICKER and CS_STATE_DIR" "$(cat "${FAKE_CLAUDE_DIR}/bg_env")" "|"
 }
 
 # A new session nobody typed into is removed when the user moves on. One that got
@@ -4981,6 +4988,7 @@ main() {
   run_test "new session id from list"       test_new_session_id_from_list
   run_test "new session failure reported"   test_new_session_failure_reported
   run_test "untrusted opens agent view"     test_new_session_untrusted_opens_agents
+  run_test "bg env clean"                   test_bg_env_clean
   run_test "untouched cleanup guard"        test_untouched_cleanup_guard
   run_test "stop shows feedback"            test_stop_shows_feedback
   run_test "remove drops the row"           test_remove_drops_the_row

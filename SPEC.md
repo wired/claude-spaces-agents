@@ -580,7 +580,8 @@ after a wait. It takes two Ctrl+C to stop it, quick or with the wait between.
 - **Its own tmux server.** It runs in a tmux server named after the project as the view's is,
   with the prefix `csr`: `csr-<tail>-<checksum>`, one tmux session `rc`. So it outlives the view:
   detach, reload, a hop, `--reset`, and Shutdown, which ends only `csa-*` servers. The next view
-  of the project finds it by name. A reboot ends it.
+  of the project finds it by name. A reboot ends it; `--restore-remote-controls` starts it
+  again (below).
 - **Started** with `-f /dev/null` (no user tmux.conf), `prefix` and `prefix2` off, no status
   bar, `escape-time 0`, the binding that counts Ctrl+C (below), from the project root, and the
   server option `@csa_rc_path` set to the project path. It runs `claude remote-control
@@ -638,6 +639,28 @@ after a wait. It takes two Ctrl+C to stop it, quick or with the wait between.
   `#{?@csa_rc_down,1,0}#{@csa_rc_path}`. A project is listed only when the server answers and
   its name is the one its path gives. A socket outlives its server: asking it fails, and it is
   skipped. It is not removed, which could race a server that is starting.
+- **Recorded on every poll.** `remote_controls` in the data dir has a line per project whose
+  remote control ran: the boot it was seen in, then its path. The boot is
+  `/proc/sys/kernel/random/boot_id` (`kern.boottime` on macOS; with neither, nothing is
+  recorded). `:r` and every poll give each one running a line of this boot. A line of this boot
+  whose remote control no longer runs was stopped, and goes. A line of an earlier boot stays
+  until that remote control runs again. The file is written only when that changes, to a
+  temporary file then renamed: every picker keeps it, and they agree because they see the same
+  servers. A poll runs only while someone is attached, or a picker follows the cache (§
+  Polling): a remote control stopped just before a reboot, with no poll since, comes back.
+- **Restored after a reboot.** `claude-spaces-agents --restore-remote-controls` needs no
+  terminal and makes no view. Each project with a line of an earlier boot, whose folder is
+  there and whose remote control does not run, gets it started as `:r` starts it. A folder that
+  is gone is forgotten. Each line of a remote control it started, or found running, is given
+  this boot; one that did not start keeps its boot, and the run exits 1, so a later run tries
+  again. Of the preflight it runs only the Claude Code floor: `claude agents --json` could start
+  Claude's supervisor. A host runs it at boot as the user, once the network is up, with the
+  same tmux socket directory as the user's shells, and lets the servers it starts outlive it
+  (a systemd unit: `KillMode=process`). A remote control it starts has its environment, not the
+  user's shell's, for as long as it runs: the run sets `PATH` so that `claude` is found. A run
+  whose network refuses fails at once and the loop retries (§ Verified). Started within about
+  four hours, the remote controls rejoin their kept environments, and their sessions answer
+  again. A picker finds them like any other.
 - **In the list.** A project with a remote control has ` ⇄` after its name, in every picker,
   and is listed even with no session (§ Projects). While this project's remote control is
   shown, its row has the Focused or Active look of a shown session: the Active colour, and the
@@ -810,8 +833,8 @@ roughly 15% of a core per picker.
   it is derived from the state and the transcript, not from watching.
 - A detached picker follows the cache: each time it is written, the picker reads it and draws its
   list again. So a hop opens on the current list instead of the one from the last visit. It only
-  draws: terminals, `seen/` files and the displayed session are dealt with once a client is
-  attached. With no client attached to any picker nobody writes the cache, and the first one
+  draws, and keeps the record of remote controls (§ Remote control): terminals, `seen/` files
+  and the displayed session are dealt with once a client is attached. With no client attached to any picker nobody writes the cache, and the first one
   attached to is out of date until its first scan.
 - Following costs each detached picker about 1% of a core with 27 sessions listed, 5 of them
   working. It grows with the sessions that are working: each one's transcript is read again.
@@ -987,6 +1010,7 @@ Checked on Claude Code 2.1.325, with throwaway background sessions in an isolate
 | `claude remote-control` (2.1.332) | Run without the flag, from an untrusted scratch directory, in a tmux server of its own, shown through a nested `tmux attach` in a pane of another server. Its trust prompt worked through the nested client. Its keys arrived (space showed and hid the QR code). It redrew at a new size. The outer pane's title stayed the marker. With the outer server killed it kept running, and a new server's attach showed the same environment and session. Ctrl+C on an idle one: exit 0, its session's process gone, its server ended, the nested client exit 0. Its sessions are `kind: interactive` in `--json`, children of its process, and not in agent view. |
 | `claude remote-control`, from its code (2.1.332) | Keys are read raw: `if(C===3\|\|C===4){process.emit("SIGINT");return}`. SIGINT, SIGTERM and SIGHUP abort it, and it exits with `process.exit(ce?yQl:0)`, `ce=!nn.signal.aborted&&lt!=="single-session"`, `yQl=4`: 0 when asked to stop, 4 when it ended by itself. |
 | `claude remote-control --no-create-session-in-dir --keep-environment` (2.1.345) | Not in `--help`; its message says it needs `--no-create-session-in-dir`. 2.1.332 refuses it: `Unknown argument`. A run keeps the folder's environment in `bridge-pointer.host.json`, in the folder's directory under `~/.claude/projects/` (its path with every character but a letter or digit made `-`), written at start, every hour and at Ctrl+C. The next run logs `Found prior environment … requesting reuse on registration` and registers with it, also 4 s after the last one ended. Ctrl+C logs `Skipping archive+deregister to allow resume`. Without the flag every start registered a new environment, and after a reboot the sessions of the old one got no answer. A run with the flag and `--spawn=worktree`, given a hand-written pointer to that old environment, registered with it, and the sessions messaged since answered again, each in its own worktree. `--forget-environment` deletes the environment. Its warning says it replaces one it finds too old, and that earlier sessions then won't reconnect; not seen. A second run in a folder that one serves exits 69: `Error: This folder is already served by a terminal \`claude remote-control\` on this device. Stop it first.` A run without the flag was refused so for a few minutes after a run with it had ended. |
+| The same, with no network (2.1.345) | With its proxy set to a closed port it exits 69 within a second, and the kept environment is left as it was. The next run with the network registers with that environment. A network that hangs instead of refusing was not tried. |
 | tmux 3.8 | A socket file outlives its server. `remain-on-exit failed` keeps a failed pane but pushes its output into the history. A command given as several arguments runs without `default-shell`. |
 
 Not verified:
@@ -1013,6 +1037,9 @@ Not verified:
   session, a network outage it gave up on), the limit past which Claude replaces the kept
   environment, and a reboot with a pointer the loop's own run left (the one seen was written by
   hand).
+- **`--restore-remote-controls` at a real boot.** It was run by hand in a unit's environment
+  (`env -i`, from `/`, with the unit's `PATH`), with a line of a made-up earlier boot, not from a
+  unit after a reboot. macOS's `kern.boottime` as the boot was not tried.
 
 ## Open questions
 

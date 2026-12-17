@@ -1308,6 +1308,21 @@ load_breaks << 'BREAKS'
 -   elif ((!force)) && [[ -f "${cache}" ]]; then
 +   elif [[ -f "${cache}" ]]; then
 
+@@ a seen file that cannot be removed prints into the picker | test_seen_unwritable
+-       rm -f "${SEEN_DIR}/${id}" 2>/dev/null
++       rm -f "${SEEN_DIR}/${id}"
+
+@@ terminal files that cannot be removed print into the picker | test_term_forget_unwritable
+-   rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area} 2>/dev/null
++   rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area}
+
+@@ a state dir that cannot be written stops the list and prints into the picker | test_poll_state_unwritable
+-     { : > "${errf}"; } 2>/dev/null || errf=/dev/null
+
+@@ a cache that cannot be written prints into the picker | test_poll_cache_unwritable
+-     if { printf '%s\n' "${json}" > "${cache}.$$"; } 2>/dev/null; then
++     if printf '%s\n' "${json}" > "${cache}.$$" 2>/dev/null; then
+
 @@ a missing state file leaves the old value | test_read_state_into
 -   printf -v "$1" '%s' "${_v}"
 +   [[ -z "${_v}" ]] || printf -v "$1" '%s' "${_v}"
@@ -1367,15 +1382,78 @@ load_breaks << 'BREAKS'
 +   cs_client_respawn "${CS_T_WELCOME}" "${STATE_DIR}/client.sh rc" || { cs_client_ensure; return 1; }
 
 @@ its server does not say which project it is for | test_rc_start_and_show test_e2e_remote_control
--           set -g @csa_rc_path "${PWD}" \; \
+-         set -g @csa_rc_path "$1" \; \
 
 @@ the client pane attaches to the view's server | test_rc_start_and_show
 -     printf '    env -u TMUX tmux -L %q attach -t rc\n' "$(cs_server_name "${PWD}" csr)"
 +     printf '    env -u TMUX tmux -L %q attach -t rc\n' "$(cs_server_name "${PWD}")"
 
 @@ it gets the picker's variables | test_rc_env_clean
--       unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
-+       unset TMUX TMUX_PANE
+-     unset CS_PICKER CS_STATE_DIR TMUX TMUX_PANE
++     unset TMUX TMUX_PANE
+
+@@ the poll keeps no record of the remote controls | test_rc_record
+-   cs_rc_record_sync
+
+@@ a running remote control is not recorded | test_rc_record
+-     new["${BOOT_ID} ${p}"]=1
++     :
+
+@@ one stopped in this boot stays recorded | test_rc_record
+-       [[ "${b}" == "${BOOT_ID}" || -n "${RC_PATHS[${p}]+x}" ]] && continue
++       [[ -n "${RC_PATHS[${p}]+x}" ]] && continue
+
+@@ the ones of an earlier boot are forgotten | test_rc_record
+-       new["${l}"]=1
+
+@@ an earlier boot's line stays beside one that runs again | test_rc_record
+-       [[ "${b}" == "${BOOT_ID}" || -n "${RC_PATHS[${p}]+x}" ]] && continue
++       [[ "${b}" == "${BOOT_ID}" ]] && continue
+
+@@ :r does not record it until the next poll | test_rc_record
+-     cs_rc_record_sync
++     :
+
+@@ one that did not start is given this boot | test_rc_restore_failed_start
+-           lines+=("${b} ${p}")
++           lines+=("${BOOT_ID} ${p}")
+
+@@ one that did not start is not reported | test_rc_restore_failed_start
+-           rc=1
++           rc=0
+
+@@ a record that cannot be removed prints into the picker | test_rc_record_unwritable
+-     rm -f "${RC_RECORD_FILE}" 2>/dev/null
++     rm -f "${RC_RECORD_FILE}"
+
+@@ one from before the reboot is not started | test_rc_restore test_rc_restore_entrypoint
+-         if cs_rc_start "${p}"; then
++         if true; then
+
+@@ one of this boot is started again | test_rc_restore
+-     if [[ "${b}" != "${BOOT_ID}" ]]; then
++     if true; then
+
+@@ a folder that is gone is started | test_rc_restore
+-       if [[ ! -d "${p}" ]]; then
++       if false; then
+
+@@ one that runs is started again | test_rc_restore
+-       if [[ -z "${RC_PATHS[${p}]+x}" ]]; then
++       if true; then
+
+@@ the record keeps the boot before | test_rc_restore
+-     lines+=("${BOOT_ID} ${p}")
++     lines+=("${b} ${p}")
+
+@@ a Claude without --keep-environment restores | test_rc_restore_claude_floor
+-   [[ -n "${BOOT_ID}" && -f "${RC_RECORD_FILE}" ]] || return 0
+-   cs_claude_version_ok || return 1
++   [[ -n "${BOOT_ID}" && -f "${RC_RECORD_FILE}" ]] || return 0
+
+@@ --restore-remote-controls does nothing | test_rc_restore_entrypoint
+-   cs_restore_remote_controls
++   :
 
 @@ Enter on this project's row does not show it | test_rc_shown_again test_e2e_remote_control
 -         cs_open_rc show || true
@@ -1398,8 +1476,8 @@ load_breaks << 'BREAKS'
 +   trap '' INT
 
 @@ its server does not count Ctrl+C | test_rc_quick_double
--           bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
-+           bind -n C-c send-keys C-c
+-         bind -n C-c set -gF @csa_rc_cc '#{e|+:#{@csa_rc_cc},1}' '\;' send-keys C-c
++         bind -n C-c send-keys C-c
 
 @@ two Ctrl+C while it runs are not looked at | test_rc_quick_double
 -   [[ "${cc}" =~ ^[0-9]+$ ]] && ((cc >= 2)) && exit 0
@@ -1429,12 +1507,12 @@ load_breaks << 'BREAKS'
 +     [[ "${out}" == 0/* ]] || continue
 
 @@ :r waits out one that waits | test_rc_waiting
--       if [[ "${st}" == "down" ]]; then
-+       if [[ "${st}" == "never" ]]; then
+-     if [[ "${2:-}" == "down" ]]; then
++     if [[ "${2:-}" == "never" ]]; then
 
 @@ one started at once stays marked waiting | test_rc_waiting
--         _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
-+         _tmux respawn-pane -k -t rc -c "${PWD}" bash -c "${CS_RC_LOOP}"
+-       _tmux set -gu @csa_rc_down \; respawn-pane -k -t rc -c "$1" bash -c "${CS_RC_LOOP}"
++       _tmux respawn-pane -k -t rc -c "$1" bash -c "${CS_RC_LOOP}"
 
 @@ the mark of one that waits is not in the bell colour | test_rc_waiting
 -     if [[ -n "${rc_down}" ]]; then

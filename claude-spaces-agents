@@ -830,7 +830,11 @@ cs_agents_refresh() {
   fi
   if ((!from_cache)); then
     # temp file + mv: another picker reading the cache never sees half of it
-    printf '%s\n' "${json}" > "${cache}.$$" 2>/dev/null && mv "${cache}.$$" "${cache}" 2>/dev/null
+    if { printf '%s\n' "${json}" > "${cache}.$$"; } 2>/dev/null; then
+      mv "${cache}.$$" "${cache}" 2>/dev/null
+    else
+      rm -f "${cache}.$$" 2>/dev/null
+    fi
   fi
   POLL_ERROR=""
   POLLED=1

@@ -1308,6 +1308,10 @@ load_breaks << 'BREAKS'
 -   elif ((!force)) && [[ -f "${cache}" ]]; then
 +   elif [[ -f "${cache}" ]]; then
 
+@@ a cache that cannot be written prints into the picker | test_poll_cache_unwritable
+-     if { printf '%s\n' "${json}" > "${cache}.$$"; } 2>/dev/null; then
++     if printf '%s\n' "${json}" > "${cache}.$$" 2>/dev/null; then
+
 @@ a missing state file leaves the old value | test_read_state_into
 -   printf -v "$1" '%s' "${_v}"
 +   [[ -z "${_v}" ]] || printf -v "$1" '%s' "${_v}"

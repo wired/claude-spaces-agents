@@ -941,7 +941,7 @@ cs_seen_refresh() {
     fi
     SEEN_ABSENT["${id}"]=$(( ${SEEN_ABSENT[${id}]:-0} + 1 ))
     if ((SEEN_ABSENT[${id}] >= 5)); then
-      rm -f "${SEEN_DIR}/${id}"
+      rm -f "${SEEN_DIR}/${id}" 2>/dev/null
       unset "SEEN_ABSENT[${id}]" "SEEN_AT[${id}]"
     fi
   done
@@ -2371,7 +2371,7 @@ cs_term_park_shown() {
 # Forget session $1's terminal: its state files, not the pane.
 cs_term_forget() {
   [[ "$1" =~ ${ID_RE} ]] || return 0
-  rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area}
+  rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area} 2>/dev/null
 }
 
 # Kill session $1's terminal and forget it.

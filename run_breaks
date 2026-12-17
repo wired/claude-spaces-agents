@@ -1308,6 +1308,14 @@ load_breaks << 'BREAKS'
 -   elif ((!force)) && [[ -f "${cache}" ]]; then
 +   elif [[ -f "${cache}" ]]; then
 
+@@ a seen file that cannot be removed prints into the picker | test_seen_unwritable
+-       rm -f "${SEEN_DIR}/${id}" 2>/dev/null
++       rm -f "${SEEN_DIR}/${id}"
+
+@@ terminal files that cannot be removed print into the picker | test_term_forget_unwritable
+-   rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area} 2>/dev/null
++   rm -f "${STATE_DIR}/term/$1"{,.shown,.height,.width,.orient,.keep,.area}
+
 @@ a state dir that cannot be written stops the list and prints into the picker | test_poll_state_unwritable
 -     { : > "${errf}"; } 2>/dev/null || errf=/dev/null
 

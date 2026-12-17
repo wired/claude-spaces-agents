@@ -3902,6 +3902,38 @@ test_poll_cache_unwritable() {
   assert_eq "listed anyway" "${AG_IDS[*]}" "aaaaaaa1"
 }
 
+test_seen_unwritable() {
+  touch "${SEEN_DIR}/aaaaaaa9"
+  chmod 500 "${SEEN_DIR}"
+  if [[ -w "${SEEN_DIR}" ]]; then
+    chmod 700 "${SEEN_DIR}"
+    fail "the seen dir is still writable (run as root?)"
+    return 1
+  fi
+  local i
+  : > "${TEST_TMP}/poll.stderr"
+  for i in 1 2 3 4 5 6; do
+    cs_poll 1 > /dev/null 2>> "${TEST_TMP}/poll.stderr"
+  done
+  chmod 700 "${SEEN_DIR}"
+  assert_eq "counted again" "${SEEN_ABSENT[aaaaaaa9]:-}" "1" || return 1
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/poll.stderr")" ""
+}
+
+test_term_forget_unwritable() {
+  touch "${STATE_DIR}/term/aaaaaaa9" "${STATE_DIR}/term/aaaaaaa9.shown"
+  chmod 500 "${STATE_DIR}/term"
+  if [[ -w "${STATE_DIR}/term" ]]; then
+    chmod 700 "${STATE_DIR}/term"
+    fail "the term dir is still writable (run as root?)"
+    return 1
+  fi
+  cs_term_forget aaaaaaa9 2> "${TEST_TMP}/forget.stderr"
+  chmod 700 "${STATE_DIR}/term"
+  rm -f "${STATE_DIR}/term/aaaaaaa9" "${STATE_DIR}/term/aaaaaaa9.shown"
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/forget.stderr")" ""
+}
+
 test_poll_state_unwritable() {
   fake_add aaaaaaa1 done idle "alpha"
   chmod 500 "${STATE_DIR}"
@@ -5199,6 +5231,8 @@ main() {
   run_test "poll cache shared"              test_poll_cache_shared
   run_test "poll cache unwritable"          test_poll_cache_unwritable
   run_test "poll state unwritable"          test_poll_state_unwritable
+  run_test "seen unwritable"                test_seen_unwritable
+  run_test "term forget unwritable"         test_term_forget_unwritable
   run_test "read state into"                test_read_state_into
   run_test "scripts injection safe"         test_scripts_injection_safe
   run_test "config injection safe"          test_config_injection_safe

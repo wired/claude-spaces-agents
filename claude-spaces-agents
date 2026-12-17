@@ -810,8 +810,10 @@ cs_agents_refresh() {
     fi
   fi
   if ((!from_cache)); then
-    if ! json=$(cs_claude agents --json --all 2>"${STATE_DIR}/poll.err"); then
-      { POLL_ERROR=$(< "${STATE_DIR}/poll.err"); } 2>/dev/null
+    local errf="${STATE_DIR}/poll.err"
+    { : > "${errf}"; } 2>/dev/null || errf=/dev/null
+    if ! json=$(cs_claude agents --json --all 2>"${errf}"); then
+      { POLL_ERROR=$(< "${errf}"); } 2>/dev/null
       POLL_ERROR="${POLL_ERROR%%$'\n'*}"
       [[ -n "${POLL_ERROR}" ]] || POLL_ERROR="claude agents --json failed"
       return 1

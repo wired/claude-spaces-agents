@@ -1308,6 +1308,9 @@ load_breaks << 'BREAKS'
 -   elif ((!force)) && [[ -f "${cache}" ]]; then
 +   elif [[ -f "${cache}" ]]; then
 
+@@ a state dir that cannot be written stops the list and prints into the picker | test_poll_state_unwritable
+-     { : > "${errf}"; } 2>/dev/null || errf=/dev/null
+
 @@ a cache that cannot be written prints into the picker | test_poll_cache_unwritable
 -     if { printf '%s\n' "${json}" > "${cache}.$$"; } 2>/dev/null; then
 +     if printf '%s\n' "${json}" > "${cache}.$$" 2>/dev/null; then

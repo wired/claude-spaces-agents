@@ -3902,6 +3902,20 @@ test_poll_cache_unwritable() {
   assert_eq "listed anyway" "${AG_IDS[*]}" "aaaaaaa1"
 }
 
+test_poll_state_unwritable() {
+  fake_add aaaaaaa1 done idle "alpha"
+  chmod 500 "${STATE_DIR}"
+  if [[ -w "${STATE_DIR}" ]]; then
+    chmod 700 "${STATE_DIR}"
+    fail "the state dir is still writable (run as root?)"
+    return 1
+  fi
+  cs_poll 1 > /dev/null 2> "${TEST_TMP}/poll.stderr"
+  chmod 700 "${STATE_DIR}"
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/poll.stderr")" "" || return 1
+  assert_eq "listed anyway" "${AG_IDS[*]}" "aaaaaaa1"
+}
+
 test_read_state_into() {
   local v rc
   printf 'a\nb\n\n' > "${STATE_DIR}/rsi_multi"
@@ -5184,6 +5198,7 @@ main() {
   run_test "background ends nothing"        test_background_ends_nothing
   run_test "poll cache shared"              test_poll_cache_shared
   run_test "poll cache unwritable"          test_poll_cache_unwritable
+  run_test "poll state unwritable"          test_poll_state_unwritable
   run_test "read state into"                test_read_state_into
   run_test "scripts injection safe"         test_scripts_injection_safe
   run_test "config injection safe"          test_config_injection_safe

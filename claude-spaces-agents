@@ -1696,7 +1696,7 @@ cs_client_write_scripts() {
 
 cs_set_displayed() {
   DISPLAYED="$1"
-  echo "${DISPLAYED}" > "${STATE_DIR}/displayed"
+  { echo "${DISPLAYED}" > "${STATE_DIR}/displayed"; } 2>/dev/null
 }
 
 # Create the client pane beside the picker if it is missing or dead.
@@ -1716,7 +1716,7 @@ cs_client_ensure() {
           -P -F '#{pane_id}' "${STATE_DIR}/welcome.sh" 2>/dev/null) || return 1
   [[ -n "${pane}" ]] || return 1
   CLIENT_PANE="${pane}"
-  echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"
+  { echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"; } 2>/dev/null
   _tmux select-pane -t "${CLIENT_PANE}" -T "${CS_T_WELCOME}" \; \
         resize-pane -t "${PICKER_PANE}" -x "${PICKER_WIDTH}" 2>/dev/null || true
   cs_set_displayed ""
@@ -1895,7 +1895,7 @@ cs_tick() {
   cs_read_state_into nid new_session
   if [[ -n "${nid}" && -v "AG_STATE[${nid}]" ]]; then
     if [[ "${AG_STATE[${nid}]}" != "blocked" || "${AG_STATUS[${nid}]}" != "idle" ]]; then
-      rm -f "${STATE_DIR}/new_session"
+      rm -f "${STATE_DIR}/new_session" 2>/dev/null
     fi
   fi
   cs_rescan
@@ -2761,7 +2761,7 @@ cs_cleanup_new_session() {
   cs_read_state_into nid new_session
   [[ -n "${nid}" ]] || return 0
   [[ "${nid}" == "${keep}" ]] && return 0
-  rm -f "${STATE_DIR}/new_session"
+  rm -f "${STATE_DIR}/new_session" 2>/dev/null
   [[ "${nid}" =~ ${ID_RE} ]] || return 0
   cs_poll 1 || return 0
   [[ "${AG_STATE[${nid}]:-}" == "blocked" && "${AG_STATUS[${nid}]:-}" == "idle" ]] || return 0
@@ -2812,7 +2812,7 @@ cs_new_session() {
     FOOTER_MSG="the new session did not appear in the list"
     return 1
   fi
-  echo "${id}" > "${STATE_DIR}/new_session"
+  { echo "${id}" > "${STATE_DIR}/new_session"; } 2>/dev/null
   cs_rescan
   cs_show_session "${id}"
 }
@@ -3637,11 +3637,11 @@ cs_picker_loop() {
       fi
       # Timeout — window focus, then one scan
       if [[ -f "${STATE_DIR}/focus_in" ]]; then
-        rm -f "${STATE_DIR}/focus_in"
+        rm -f "${STATE_DIR}/focus_in" 2>/dev/null
         WINDOW_FOCUSED=1
       fi
       if [[ -f "${STATE_DIR}/focus_out" ]]; then
-        rm -f "${STATE_DIR}/focus_out"
+        rm -f "${STATE_DIR}/focus_out" 2>/dev/null
         WINDOW_FOCUSED=0
       fi
       cs_tick
@@ -3807,7 +3807,10 @@ cs_detach() {
 cs_switch_to_project() {
   local target_path="$1" id="${2:-}"
   [[ -n "${target_path}" ]] || return 0
-  printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"
+  if ! { printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"; } 2>/dev/null; then
+    FOOTER_MSG="could not switch: the state dir cannot be written"
+    return 1
+  fi
   cs_detach
 }
 
@@ -3857,7 +3860,12 @@ cs_consume_pending_load() {
   local pending idx
   cs_read_state_into pending pending_load
   [[ -n "${pending}" ]] || return 0
-  rm -f "${STATE_DIR}/pending_load"
+  if rm -f "${STATE_DIR}/pending_load" 2>/dev/null; then
+    [[ "${pending}" != "${PENDING_STUCK:-}" ]] || { PENDING_STUCK=""; return 0; }
+  else
+    [[ "${pending}" != "${PENDING_STUCK:-}" ]] || return 0
+    PENDING_STUCK="${pending}"
+  fi
   # cs_mark_seen reads it, until this function returns
   local SEEN_HOLD=1
   [[ "${pending}" =~ ${ID_RE} || "${pending}" =~ ${ACTION_RE} ]] || return 0

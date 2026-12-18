@@ -870,8 +870,8 @@ load_breaks << 'BREAKS'
 # ── other projects ───────────────────────────────
 
 @@ a hop does not say which session to show | test_hop_writes_switch_target test_e2e_hop
--   printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"
-+   printf '%s\n' "${target_path}" > "${STATE_DIR}/switch_target"
+-   if ! { printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"; } 2>/dev/null; then
++   if ! { printf '%s\n' "${target_path}" > "${STATE_DIR}/switch_target"; } 2>/dev/null; then
 
 @@ selecting another project's session does nothing | test_hop_writes_switch_target
 -     remote)
@@ -897,7 +897,8 @@ load_breaks << 'BREAKS'
 +   [[ "${idx}" != "-1" ]] || return 0
 
 @@ a hop's request is never cleared | test_pending_load_shows_session
--   rm -f "${STATE_DIR}/pending_load"
+-   if rm -f "${STATE_DIR}/pending_load" 2>/dev/null; then
++   if :; then
 
 @@ the launcher drops what a hop asked for | test_e2e_hop test_e2e_new_in_other_project
 -         [[ "${target_id}" =~ ${ID_RE} || "${target_id}" =~ ${ACTION_RE} ]] && pending="${target_id}"
@@ -1222,6 +1223,46 @@ load_breaks << 'BREAKS'
 @@ a placed terminal's .orient that cannot be written prints | test_term_unwritable_bottom test_term_unwritable_new
 -   { echo "${orient}" > "${STATE_DIR}/term/${id}.orient"; } 2>/dev/null
 +   echo "${orient}" > "${STATE_DIR}/term/${id}.orient"
+
+@@ the displayed session that cannot be written prints | test_state_unwritable_session
+-   { echo "${DISPLAYED}" > "${STATE_DIR}/displayed"; } 2>/dev/null
++   echo "${DISPLAYED}" > "${STATE_DIR}/displayed"
+
+@@ a client pane that cannot be written prints | test_state_unwritable_client
+-   { echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"; } 2>/dev/null
++   echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"
+
+@@ a tick that cannot remove new_session prints | test_state_unwritable_session
+-       rm -f "${STATE_DIR}/new_session" 2>/dev/null
++       rm -f "${STATE_DIR}/new_session"
+
+@@ a cleanup that cannot remove new_session prints | test_state_unwritable_session
+-   rm -f "${STATE_DIR}/new_session" 2>/dev/null
++   rm -f "${STATE_DIR}/new_session"
+
+@@ a new session that cannot be recorded prints | test_state_unwritable_new_session test_pending_load_stuck
+-   { echo "${id}" > "${STATE_DIR}/new_session"; } 2>/dev/null
++   echo "${id}" > "${STATE_DIR}/new_session"
+
+@@ a hop that cannot be recorded prints | test_state_unwritable_hop
+-   if ! { printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"; } 2>/dev/null; then
++   if ! printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"; then
+
+@@ a hop that cannot be recorded detaches anyway | test_state_unwritable_hop
+-     FOOTER_MSG="could not switch: the state dir cannot be written"
+-     return 1
++     FOOTER_MSG="could not switch: the state dir cannot be written"
+
+@@ a pending load that cannot be removed prints | test_pending_load_stuck
+-   if rm -f "${STATE_DIR}/pending_load" 2>/dev/null; then
++   if rm -f "${STATE_DIR}/pending_load"; then
+
+@@ a pending load that cannot be removed is done at every tick | test_pending_load_stuck
+-     [[ "${pending}" != "${PENDING_STUCK:-}" ]] || return 0
+
+@@ a stuck pending load is done again once it can be removed | test_pending_load_stuck
+-     [[ "${pending}" != "${PENDING_STUCK:-}" ]] || { PENDING_STUCK=""; return 0; }
++     :
 
 @@ a hidden terminal's .shown that cannot be removed prints | test_term_unwritable_bottom
 -   rm -f "${STATE_DIR}/term/${id}.shown" 2>/dev/null

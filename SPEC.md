@@ -438,6 +438,8 @@ Selecting another project's row or one of its sessions hops to that project's se
 writes `switch_target` with the project path and what to do there, then detaches. What to do is
 a session's `id`, or `new`, `agents` or `rc` for a command (§ Actions). For a project row it
 is `rc-show` when that project's remote control is listed as running, and nothing otherwise.
+When `switch_target` cannot be written, the picker stays, and its footer says
+`could not switch: the state dir cannot be written`.
 
 The view that is left keeps running, and its cursor goes back to the session it shows. With
 nothing shown it goes to its own project's first session, or to that project's row when it has
@@ -448,7 +450,8 @@ The launcher changes directory, initializes the target's state, and only then wr
 server that is not running. The target's picker reads it at startup or on its next scan. A
 picker that does not know a value drops it: `new` is not an `id`. At startup it is done last,
 after the picker has taken the focus for a view with nothing shown: what it shows keeps the
-focus, a session, agent view or a remote control alike.
+focus, a session, agent view or a remote control alike. One that cannot be removed, in a
+state dir that cannot be written, is done once, and not again when it can be removed later.
 
 Enter on the picker's own project row hops nowhere. It shows the project's remote control when
 one runs, and does nothing otherwise.

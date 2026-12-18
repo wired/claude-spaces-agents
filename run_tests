@@ -3998,6 +3998,69 @@ test_term_unwritable_new() {
   assert_eq "nothing printed" "$(cat "${TEST_TMP}/term.stderr")" ""
 }
 
+state_rewrite() {
+  echo "${DISPLAYED}" > "${STATE_DIR}/displayed"
+  echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"
+}
+
+test_state_unwritable_session() {
+  fake_add aaaaaaa1 done idle "alpha"
+  cs_poll 1 || { fail "poll failed"; return 1; }
+  echo aaaaaaa1 > "${STATE_DIR}/new_session"
+  unwritable "${STATE_DIR}" || return 1
+  {
+    cs_set_displayed aaaaaaa1
+    cs_tick
+    cs_cleanup_new_session ""
+  } 2> "${TEST_TMP}/state.stderr"
+  writable "${STATE_DIR}"
+  rm -f "${STATE_DIR}/new_session"
+  cs_set_displayed ""
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/state.stderr")" ""
+}
+
+test_state_unwritable_new_session() {
+  unwritable "${STATE_DIR}" || return 1
+  cs_new_session > /dev/null 2> "${TEST_TMP}/state.stderr"
+  writable "${STATE_DIR}"
+  state_rewrite
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/state.stderr")" ""
+}
+
+test_state_unwritable_client() {
+  _tmux kill-pane -t "${CLIENT_PANE}"
+  unwritable "${STATE_DIR}" || return 1
+  cs_client_ensure 2> "${TEST_TMP}/state.stderr"
+  writable "${STATE_DIR}"
+  state_rewrite
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/state.stderr")" ""
+}
+
+test_state_unwritable_hop() {
+  local rc=0
+  unwritable "${STATE_DIR}" || return 1
+  cs_switch_to_project "${TEST_TMP}/elsewhere" 2> "${TEST_TMP}/state.stderr" || rc=$?
+  writable "${STATE_DIR}"
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/state.stderr")" "" || return 1
+  assert_eq "stays" "${rc}" "1" || return 1
+  assert_eq "says why" "${FOOTER_MSG}" "could not switch: the state dir cannot be written"
+}
+
+test_pending_load_stuck() {
+  echo new > "${STATE_DIR}/pending_load"
+  unwritable "${STATE_DIR}" || return 1
+  {
+    cs_consume_pending_load
+    cs_consume_pending_load
+  } 2> "${TEST_TMP}/state.stderr"
+  writable "${STATE_DIR}"
+  cs_consume_pending_load
+  state_rewrite
+  assert_eq "nothing printed" "$(cat "${TEST_TMP}/state.stderr")" "" || return 1
+  [[ ! -f "${STATE_DIR}/pending_load" ]] || { fail "pending_load left once the dir is writable again"; return 1; }
+  assert_eq "started once" "$(grep -c '^bg' "${FAKE_CLAUDE_DIR}/cmd.log")" "1"
+}
+
 test_poll_state_unwritable() {
   fake_add aaaaaaa1 done idle "alpha"
   chmod 500 "${STATE_DIR}"
@@ -5300,6 +5363,11 @@ main() {
   run_test "term unwritable bottom"         test_term_unwritable_bottom
   run_test "term unwritable side"           test_term_unwritable_side
   run_test "term unwritable new"            test_term_unwritable_new
+  run_test "state unwritable session"       test_state_unwritable_session
+  run_test "state unwritable new session"   test_state_unwritable_new_session
+  run_test "state unwritable client"        test_state_unwritable_client
+  run_test "state unwritable hop"           test_state_unwritable_hop
+  run_test "pending load stuck"             test_pending_load_stuck
   run_test "read state into"                test_read_state_into
   run_test "scripts injection safe"         test_scripts_injection_safe
   run_test "config injection safe"          test_config_injection_safe

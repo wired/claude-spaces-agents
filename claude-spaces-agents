@@ -1696,7 +1696,7 @@ cs_client_write_scripts() {
 
 cs_set_displayed() {
   DISPLAYED="$1"
-  echo "${DISPLAYED}" > "${STATE_DIR}/displayed"
+  { echo "${DISPLAYED}" > "${STATE_DIR}/displayed"; } 2>/dev/null
 }
 
 # Create the client pane beside the picker if it is missing or dead.
@@ -1716,7 +1716,7 @@ cs_client_ensure() {
           -P -F '#{pane_id}' "${STATE_DIR}/welcome.sh" 2>/dev/null) || return 1
   [[ -n "${pane}" ]] || return 1
   CLIENT_PANE="${pane}"
-  echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"
+  { echo "${CLIENT_PANE}" > "${STATE_DIR}/client_pane"; } 2>/dev/null
   _tmux select-pane -t "${CLIENT_PANE}" -T "${CS_T_WELCOME}" \; \
         resize-pane -t "${PICKER_PANE}" -x "${PICKER_WIDTH}" 2>/dev/null || true
   cs_set_displayed ""
@@ -1895,7 +1895,7 @@ cs_tick() {
   cs_read_state_into nid new_session
   if [[ -n "${nid}" && -v "AG_STATE[${nid}]" ]]; then
     if [[ "${AG_STATE[${nid}]}" != "blocked" || "${AG_STATUS[${nid}]}" != "idle" ]]; then
-      rm -f "${STATE_DIR}/new_session"
+      rm -f "${STATE_DIR}/new_session" 2>/dev/null
     fi
   fi
   cs_rescan
@@ -2195,11 +2195,11 @@ cs_term_compute_height() {
     h=$(( (pane_h * ${h%\%} + 50) / 100 ))
   fi
   local max_h=$(( pane_h - MIN_CLAUDE_HEIGHT - 1 ))
-  rm -f "${STATE_DIR}/term/${id}.keep"
+  rm -f "${STATE_DIR}/term/${id}.keep" 2>/dev/null
   if (( h > max_h )); then
     h="${max_h}"
     # a fixed size opened without room: a resize squeezes it instead of hiding it
-    [[ "${TERMINAL_HEIGHT}" == *% ]] || echo "1" > "${STATE_DIR}/term/${id}.keep"
+    [[ "${TERMINAL_HEIGHT}" == *% ]] || { echo "1" > "${STATE_DIR}/term/${id}.keep"; } 2>/dev/null
   fi
   (( h < 3 )) && h=3
   echo "${h}"
@@ -2218,10 +2218,10 @@ cs_term_compute_width() {
     w=$(( (pane_w * ${w%\%} + 50) / 100 ))
   fi
   local max_w=$(( pane_w - MIN_CLAUDE_WIDTH - 1 ))
-  rm -f "${STATE_DIR}/term/${id}.keep"
+  rm -f "${STATE_DIR}/term/${id}.keep" 2>/dev/null
   if (( w > max_w )); then
     w="${max_w}"
-    [[ "${TERMINAL_WIDTH}" == *% ]] || echo "1" > "${STATE_DIR}/term/${id}.keep"
+    [[ "${TERMINAL_WIDTH}" == *% ]] || { echo "1" > "${STATE_DIR}/term/${id}.keep"; } 2>/dev/null
   fi
   (( w < 10 )) && w=10
   echo "${w}"
@@ -2279,18 +2279,18 @@ cs_term_save_size() {
   [[ -n "${PANE_W[${CLIENT_PANE}]:-}" ]] || return 0
   cs_term_orient orient "${id}"
   cs_client_full_size "${tp}" "${orient}"
-  echo "${FULL_W}x${FULL_H}" > "${STATE_DIR}/term/${id}.area"
+  { echo "${FULL_W}x${FULL_H}" > "${STATE_DIR}/term/${id}.area"; } 2>/dev/null
   if [[ "${orient}" == "side" ]]; then
     [[ "${TERMINAL_WIDTH}" == *% ]] || return 0
     local tw="${PANE_W[${tp}]}" sw="${PANE_W[${CLIENT_PANE}]}"
     if (( tw + sw > 0 && sw > MIN_CLAUDE_WIDTH )); then
-      echo "$(( tw * 100 / (tw + sw) ))%" > "${STATE_DIR}/term/${id}.width"
+      { echo "$(( tw * 100 / (tw + sw) ))%" > "${STATE_DIR}/term/${id}.width"; } 2>/dev/null
     fi
   else
     [[ "${TERMINAL_HEIGHT}" == *% ]] || return 0
     local th="${PANE_H[${tp}]}" sh="${PANE_H[${CLIENT_PANE}]}"
     if (( th + sh > 0 && sh > MIN_CLAUDE_HEIGHT )); then
-      echo "$(( th * 100 / (th + sh) ))%" > "${STATE_DIR}/term/${id}.height"
+      { echo "$(( th * 100 / (th + sh) ))%" > "${STATE_DIR}/term/${id}.height"; } 2>/dev/null
     fi
   fi
 }
@@ -2466,7 +2466,7 @@ cs_term_show() {
   if cs_term_in_main "${tp}"; then
     cs_term_orient cur "${id}"
     if [[ "${cur}" == "${orient}" ]]; then
-      echo "1" > "${STATE_DIR}/term/${id}.shown"
+      { echo "1" > "${STATE_DIR}/term/${id}.shown"; } 2>/dev/null
       return 0
     fi
     # the other orientation: out, then back in
@@ -2483,10 +2483,10 @@ cs_term_show() {
     tp=$(_tmux split-window "${TERM_HOW[@]}" -d -t "${CLIENT_PANE}" -l "${size}" \
           -P -F '#{pane_id}' "$(cs_term_command "${id}")" 2>/dev/null) || return 1
     [[ -n "${tp}" ]] || return 1
-    echo "${tp}" > "${STATE_DIR}/term/${id}"
+    { echo "${tp}" > "${STATE_DIR}/term/${id}"; } 2>/dev/null
   fi
-  echo "1" > "${STATE_DIR}/term/${id}.shown"
-  echo "${orient}" > "${STATE_DIR}/term/${id}.orient"
+  { echo "1" > "${STATE_DIR}/term/${id}.shown"; } 2>/dev/null
+  { echo "${orient}" > "${STATE_DIR}/term/${id}.orient"; } 2>/dev/null
   _tmux resize-pane -t "${PICKER_PANE}" -x "${PICKER_WIDTH}" 2>/dev/null || true
   # the share it starts with, so the WINCH handler can keep it
   cs_refresh_geom
@@ -2497,7 +2497,7 @@ cs_term_show() {
 cs_term_hide() {
   local id="$1" tp
   [[ "${id}" =~ ${ID_RE} ]] || return 0
-  rm -f "${STATE_DIR}/term/${id}.shown"
+  rm -f "${STATE_DIR}/term/${id}.shown" 2>/dev/null
   cs_refresh_geom
   cs_read_state_into tp "term/${id}"
   cs_term_in_main "${tp}" || return 0
@@ -2511,7 +2511,7 @@ cs_term_autohide() {
   active=$(_tmux display-message -p '#{pane_id}' 2>/dev/null || true)
   cs_term_hide "${id}"
   # the resize squeezed it before it was hidden: that size is not one to keep
-  rm -f "${STATE_DIR}/term/${id}.area"
+  rm -f "${STATE_DIR}/term/${id}.area" 2>/dev/null
   if [[ "${active}" == "${tp}" ]]; then
     _tmux select-pane -t "${CLIENT_PANE}" 2>/dev/null || true
   fi
@@ -2720,7 +2720,7 @@ cs_handle_winch() {
       fi
       want="${max}"
     else
-      rm -f "${STATE_DIR}/term/${id}.keep"
+      rm -f "${STATE_DIR}/term/${id}.keep" 2>/dev/null
     fi
     (( want < 10 )) && want=10
     _tmux resize-pane -t "${tp}" -x "${want}" 2>/dev/null || true
@@ -2745,7 +2745,7 @@ cs_handle_winch() {
       fi
       want="${max}"
     else
-      rm -f "${STATE_DIR}/term/${id}.keep"
+      rm -f "${STATE_DIR}/term/${id}.keep" 2>/dev/null
     fi
     (( want < 3 )) && want=3
     _tmux resize-pane -t "${tp}" -y "${want}" 2>/dev/null || true
@@ -2761,7 +2761,7 @@ cs_cleanup_new_session() {
   cs_read_state_into nid new_session
   [[ -n "${nid}" ]] || return 0
   [[ "${nid}" == "${keep}" ]] && return 0
-  rm -f "${STATE_DIR}/new_session"
+  rm -f "${STATE_DIR}/new_session" 2>/dev/null
   [[ "${nid}" =~ ${ID_RE} ]] || return 0
   cs_poll 1 || return 0
   [[ "${AG_STATE[${nid}]:-}" == "blocked" && "${AG_STATUS[${nid}]:-}" == "idle" ]] || return 0
@@ -2812,7 +2812,7 @@ cs_new_session() {
     FOOTER_MSG="the new session did not appear in the list"
     return 1
   fi
-  echo "${id}" > "${STATE_DIR}/new_session"
+  { echo "${id}" > "${STATE_DIR}/new_session"; } 2>/dev/null
   cs_rescan
   cs_show_session "${id}"
 }
@@ -3637,11 +3637,11 @@ cs_picker_loop() {
       fi
       # Timeout — window focus, then one scan
       if [[ -f "${STATE_DIR}/focus_in" ]]; then
-        rm -f "${STATE_DIR}/focus_in"
+        rm -f "${STATE_DIR}/focus_in" 2>/dev/null
         WINDOW_FOCUSED=1
       fi
       if [[ -f "${STATE_DIR}/focus_out" ]]; then
-        rm -f "${STATE_DIR}/focus_out"
+        rm -f "${STATE_DIR}/focus_out" 2>/dev/null
         WINDOW_FOCUSED=0
       fi
       cs_tick
@@ -3807,7 +3807,10 @@ cs_detach() {
 cs_switch_to_project() {
   local target_path="$1" id="${2:-}"
   [[ -n "${target_path}" ]] || return 0
-  printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"
+  if ! { printf '%s\n%s\n' "${target_path}" "${id}" > "${STATE_DIR}/switch_target"; } 2>/dev/null; then
+    FOOTER_MSG="could not switch: the state dir cannot be written"
+    return 1
+  fi
   cs_detach
 }
 
@@ -3857,7 +3860,12 @@ cs_consume_pending_load() {
   local pending idx
   cs_read_state_into pending pending_load
   [[ -n "${pending}" ]] || return 0
-  rm -f "${STATE_DIR}/pending_load"
+  if rm -f "${STATE_DIR}/pending_load" 2>/dev/null; then
+    [[ "${pending}" != "${PENDING_STUCK:-}" ]] || { PENDING_STUCK=""; return 0; }
+  else
+    [[ "${pending}" != "${PENDING_STUCK:-}" ]] || return 0
+    PENDING_STUCK="${pending}"
+  fi
   # cs_mark_seen reads it, until this function returns
   local SEEN_HOLD=1
   [[ "${pending}" =~ ${ID_RE} || "${pending}" =~ ${ACTION_RE} ]] || return 0
